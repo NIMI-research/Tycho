@@ -39,21 +39,8 @@ def render(state):
     if state.steps == 0:
         return np.asarray([[1, 1, 1, 1]], dtype=np.int16)
     if state.steps == 1:
-        return np.asarray([[1, 1, 1, 0]], dtype=np.int16)
-    return np.asarray([[1, 1, 0, 0]], dtype=np.int16)
-
-
-def observation_variants(state):
-    base = render(state).copy()
-    if state.steps == 1:
-        alt = base.copy()
-        alt[0, 2] = 0
-        return [alt]
-    if state.steps >= 2:
-        alt = base.copy()
-        alt[0, 1] = 0
-        return [alt]
-    return []
+        return np.asarray([[1, 1, 0, 0]], dtype=np.int16)
+    return np.asarray([[1, 0, 0, 0]], dtype=np.int16)
 
 
 def outcome(state):
@@ -95,16 +82,16 @@ def _check_predict_for_workspace(root: Path) -> dict[str, bool]:
     preds = res.get("predictions") or {}
     return {
         "worker_no_error": not res.get("error"),
-        "variant_metrics_serialized": (
+        "verify_metrics_serialized": (
             verify.get("simulation_accuracy") == 1
-            and verify.get("strict_simulation_accuracy") == 0
-            and verify.get("variant_used") == 1
+            and verify.get("strict_simulation_accuracy") == 1
+            and verify.get("variant_used") == 0
             and verify.get("prediction_coverage_status") == "complete"
         ),
-        "terminal_variant_metrics_serialized": (
+        "terminal_metrics_serialized": (
             outcome.get("terminal_render_exact") == 1
-            and outcome.get("terminal_render_strict_exact") == 0
-            and outcome.get("terminal_render_variant_used") == 1
+            and outcome.get("terminal_render_strict_exact") == 1
+            and outcome.get("terminal_render_variant_used") == 0
             and outcome.get("terminal_render_coverage_status") == "complete"
         ),
         "predictions_present": "0_0" in preds and "0_1" in preds,
@@ -124,13 +111,11 @@ def _check_bake_predictions(root: Path) -> dict[str, bool]:
     return {
         "verify_baked": (
             r0.get("verify", {}).get("simulation_accuracy") == 1
-            and r0.get("verify", {}).get("strict_simulation_accuracy") == 0
+            and r0.get("verify", {}).get("strict_simulation_accuracy") == 1
             and r0.get("verify", {}).get("prediction_coverage_status") == "complete"
             and r0.get("simulation_accuracy") == 1
         ),
-        "outcome_baked": (
-            r0.get("outcome", {}).get("terminal_render_variant_used") == 1
-        ),
+        "outcome_baked": r0.get("outcome", {}).get("terminal_render_exact") == 1,
         "wm_pred_baked": bool(r0.get("wm_pred", {}).get("plan")),
     }
 

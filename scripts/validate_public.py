@@ -63,7 +63,10 @@ def _manifest_checks() -> list[str]:
     if tracked:
         declared = set(expected) | {MANIFEST.name}
         for rel in sorted(tracked - declared):
-            errors.append(f"tracked file is absent from release manifest: {rel}")
+            # A tracked file that is gone from the working tree is a deletion that has not been
+            # committed yet, not a file outside the manifest.
+            if (ROOT / rel).exists():
+                errors.append(f"tracked file is absent from release manifest: {rel}")
     return errors
 
 
@@ -85,22 +88,23 @@ def _content_checks() -> list[str]:
 
 
 def _config_checks() -> list[str]:
-    from tycho.config.run_config import CONFIG_KEYS, apply_config_file, resolve_orchestration
-    from tycho.config.settings import TychoSettings
-    from tycho.serving import llm_client
-
     errors = []
     original = dict(os.environ)
-    original_extension = llm_client._extension
+    # Validate in a clean environment: no setting of the caller's shell applies.
+    for name in original:
+        if name.startswith(("TYCHO_", "LLM_", "ANTHROPIC_", "OPENAI_")):
+            del os.environ[name]
+    clean = dict(os.environ)
     try:
-        llm_client._extension = lambda: None
+        from tycho.config.run_config import CONFIG_KEYS, apply_config_file, resolve_orchestration
+        from tycho.config.settings import TychoSettings
+        from tycho.serving import llm_client
+
         for path in sorted((ROOT / "configs" / "paper").glob("*.yaml")):
             os.environ.clear()
-            os.environ.update(original)
+            os.environ.update(clean)
             for key in CONFIG_KEYS:
                 os.environ.pop(key.env, None)
-            for name in ("LLM_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"):
-                os.environ.pop(name, None)
             apply_config_file(path)
             backend = os.environ.get("LLM_BACKEND")
             if backend == "anthropic":
@@ -119,7 +123,7 @@ def _config_checks() -> list[str]:
                 errors.append(f"invalid config {path.relative_to(ROOT)}: {type(exc).__name__}: {exc}")
         smoke = ROOT / "configs" / "smoke" / "minimal.yaml"
         os.environ.clear()
-        os.environ.update(original)
+        os.environ.update(clean)
         for key in CONFIG_KEYS:
             os.environ.pop(key.env, None)
         os.environ.update(
@@ -135,7 +139,6 @@ def _config_checks() -> list[str]:
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - aggregate release errors
             errors.append(f"invalid config {smoke.relative_to(ROOT)}: {type(exc).__name__}: {exc}")
     finally:
-        llm_client._extension = original_extension
         os.environ.clear()
         os.environ.update(original)
     return errors
@@ -144,8 +147,9 @@ def _config_checks() -> list[str]:
 def _artifact_checks() -> list[str]:
     errors = []
     scorecards = sorted((ROOT / "artifacts" / "scorecards").glob("*.json"))
-    if len(scorecards) != 6:
-        errors.append(f"expected 6 scorecard artifacts, found {len(scorecards)}")
+    if not scorecards:
+        errors.append("no scorecard artifacts found")
+    scorecard_ids = set()
     for path in scorecards:
         try:
             data = json.loads(path.read_text())
@@ -153,6 +157,7 @@ def _artifact_checks() -> list[str]:
             errors.append(f"invalid scorecard {path.relative_to(ROOT)}: {exc}")
             continue
         card_id = data.get("scorecard_id")
+        scorecard_ids.add(card_id)
         if data.get("schema") != "tycho.public_scorecard_evidence":
             errors.append(f"unexpected scorecard schema: {path.relative_to(ROOT)}")
         if data.get("operation_mode") != "competition":
@@ -172,11 +177,116 @@ def _artifact_checks() -> list[str]:
         errors.append(f"invalid appendix metrics: {exc}")
     try:
         integrity = json.loads(integrity_path.read_text())
-        selected = integrity.get("selected_policy_runs") or {}
-        if set(selected) != {"GPT-5.6 Sol", "Opus 5"}:
-            errors.append("evaluation integrity does not describe both selected-policy runs")
+        entries = {
+            **(integrity.get("modes") or {}),
+            **(integrity.get("selected_policy_runs") or {}),
+        }
+        if not entries:
+            errors.append("evaluation integrity lists no runs")
+        for name, entry in entries.items():
+            card_id = entry.get("scorecard_id")
+            if not card_id or not str(entry.get("scorecard_url", "")).endswith(str(card_id)):
+                errors.append(f"evaluation integrity: scorecard URL/ID mismatch for {name}")
+        # Every run named there has its scorecard evidence, and no evidence file is unreferenced.
+        if {entry.get("scorecard_id") for entry in entries.values()} != scorecard_ids:
+            errors.append("evaluation integrity and artifacts/scorecards name different scorecards")
     except (OSError, json.JSONDecodeError) as exc:
         errors.append(f"invalid evaluation integrity: {exc}")
+    errors.extend(_study_summary_checks())
+    return errors
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values)
+
+
+def _study_summary_checks() -> list[str]:
+    """Internal consistency of the updated-study summary, its configurations and the README."""
+    import yaml
+
+    errors = []
+    path = ROOT / "artifacts" / "v2_study_summary.json"
+    try:
+        summary = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"invalid study summary: {exc}"]
+    if summary.get("schema") != "tycho.public_study_summary":
+        errors.append("unexpected study-summary schema")
+    study = summary.get("study") or {}
+    runs = summary.get("runs") or []
+    conditions = summary.get("conditions") or []
+    models = {entry["model"]: entry for entry in study.get("models") or []}
+    policies = study.get("policies") or []
+    per_condition = study.get("runs_per_condition") or 0
+    expected = {
+        (model, policy, run)
+        for model in models for policy in policies for run in range(1, per_condition + 1)
+    }
+    if not expected or {(r["model"], r["policy"], r["run"]) for r in runs} != expected \
+            or len(runs) != len(expected):
+        errors.append("study summary does not list every model, policy and run exactly once")
+    if len({r["scorecard_id"] for r in runs}) != len(runs):
+        errors.append("study summary repeats a scorecard")
+    readme = (ROOT / "README.md").read_text()
+    for run in runs:
+        label = f"{run['model']} / {run['policy']} / run {run['run']}"
+        card_id = run["scorecard_id"]
+        if run["scorecard_url"] != f"https://arcprize.org/scorecards/{card_id}":
+            errors.append(f"study summary: scorecard URL/ID mismatch for {label}")
+        if run["scorecard_url"] not in readme:
+            errors.append(f"README does not list the scorecard of {label}")
+        if run["scorecard_actions"] != run["actions"] \
+                or run["scorecard_levels_completed"] != run["levels_completed"] \
+                or abs(run["scorecard_score"] - run["rhae"]) > 0.005:
+            errors.append(f"study summary: scorecard and run record differ for {label}")
+        config_path = ROOT / run["config"]
+        if not config_path.is_file():
+            errors.append(f"study summary names a missing configuration: {run['config']}")
+            continue
+        config = yaml.safe_load(config_path.read_text()) or {}
+        model = models.get(run["model"]) or {}
+        if (config.get("model") or {}).get("llm_model") != run["model_id"] \
+                or run["model_id"] != model.get("model_id") \
+                or (config.get("reasoning") or {}).get("effort") != run["effort"] \
+                or run["effort"] != model.get("effort") \
+                or (config.get("orchestration") or {}).get("mode") != run["policy"]:
+            errors.append(f"configuration {run['config']} does not match {label}")
+    for condition in conditions:
+        own = [r for r in runs if (r["model"], r["policy"]) == (condition["model"], condition["policy"])]
+        if len(own) != per_condition:
+            errors.append(f"study summary: wrong number of runs for {condition['model']} / {condition['policy']}")
+            continue
+        for key in ("rhae", "games_won", "actions", "actions_vs_best_known_route", "cost_usd", "builder_calls"):
+            values = [r[key] for r in own]
+            entry = condition[key]
+            if abs(entry["mean"] - _mean(values)) > 0.01 or entry["min"] != min(values) \
+                    or entry["max"] != max(values):
+                errors.append(f"study summary: {key} of {condition['model']} / {condition['policy']} "
+                              "is not the mean and range of its runs")
+    if len(conditions) != len(models) * len(policies):
+        errors.append("study summary does not list every condition")
+
+    table = ROOT / "artifacts" / "v2_per_game_actions.csv"
+    try:
+        import csv
+
+        with table.open(newline="") as handle:
+            rows = list(csv.DictReader(handle))
+    except OSError as exc:
+        return errors + [f"invalid per-game action table: {exc}"]
+    totals = {
+        "human_actions": study.get("human_actions"),
+        "best_known_route_actions": (study.get("best_known_route") or {}).get("actions"),
+        "fewest_actions_over_all_runs": study.get("fewest_actions_per_game_over_all_runs"),
+    }
+    if len(rows) != study.get("games"):
+        errors.append("per-game action table does not cover every game")
+    for column, total in totals.items():
+        if sum(int(row[column]) for row in rows) != total:
+            errors.append(f"per-game action table: {column} does not sum to the study summary")
+    condition_columns = {f"{models[c['model']]['model_id']}/{c['policy']}" for c in conditions}
+    if rows and set(rows[0]) - set(totals) - {"game"} != condition_columns:
+        errors.append("per-game action table and study summary name different conditions")
     return errors
 
 

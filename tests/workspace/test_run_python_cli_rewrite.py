@@ -62,14 +62,30 @@ def _check_actual_run_python_execution() -> dict[str, bool]:
         }
 
 
-def main() -> int:
-    ok = True
-    for group, checks in (
+def _check_groups():
+    return (
         ("shellish_plan_line", _check_shellish_plan_line()),
         ("python3_line", _check_python3_line()),
         ("real_python", _check_real_python_unchanged()),
         ("actual_run_python", _check_actual_run_python_execution()),
-    ):
+    )
+
+
+def test_run_python_cli_rewrite() -> None:
+    """pytest entry point. Without this the module was collected but never executed: every check
+    lived behind main(), so a plain `pytest tests` run reported nothing from this file."""
+    failed = [
+        f"{group}.{name}"
+        for group, checks in _check_groups()
+        for name, passed in checks.items()
+        if not passed
+    ]
+    assert not failed, f"failed checks: {failed}"
+
+
+def main() -> int:
+    ok = True
+    for group, checks in _check_groups():
         print(f"=== {group} ===")
         for name, passed in checks.items():
             print(f"  {name}: {passed}")

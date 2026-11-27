@@ -9,26 +9,35 @@ from tycho.workspace import sandbox as sandbox_module
 from tycho.workspace.sandbox import PythonSandbox, SandboxError, SandboxResult
 
 
-def test_auto_runtime_prefers_finch_on_macos(monkeypatch) -> None:
-    monkeypatch.setattr(sandbox_module.sys, "platform", "darwin")
-    monkeypatch.setattr(
-        sandbox_module,
-        "_runtime_usable",
-        lambda name, timeout=8.0: name in {"docker", "finch"},
-    )
+def test_auto_runtime_tries_docker_first(monkeypatch) -> None:
+    monkeypatch.setattr(sandbox_module, "_runtime_usable", lambda name, timeout=8.0: True)
 
-    assert sandbox_module.resolve_runtime("auto") == "finch"
+    assert sandbox_module.resolve_runtime("auto") == "docker"
 
 
 def test_auto_runtime_uses_healthy_backend(monkeypatch) -> None:
-    monkeypatch.setattr(sandbox_module.sys, "platform", "linux")
     monkeypatch.setattr(
         sandbox_module,
         "_runtime_usable",
-        lambda name, timeout=8.0: name == "finch",
+        lambda name, timeout=8.0: name == "bubblewrap",
     )
 
-    assert sandbox_module.resolve_runtime("auto") == "finch"
+    assert sandbox_module.resolve_runtime("auto") == "bubblewrap"
+
+
+def test_named_compatible_cli_is_used_when_it_answers(monkeypatch) -> None:
+    probed = []
+
+    def usable(name, timeout=8.0):
+        probed.append(name)
+        return name == "compat-cli"
+
+    monkeypatch.setattr(sandbox_module, "_runtime_usable", usable)
+
+    assert sandbox_module.resolve_runtime("compat-cli") == "compat-cli"
+    assert probed == ["compat-cli"]  # an explicit name is never replaced by another runtime
+    with pytest.raises(SandboxError, match="unknown TYCHO_SANDBOX_RUNTIME"):
+        sandbox_module.resolve_runtime("not a cli; rm")
 
 
 def test_explicit_unavailable_runtime_fails(monkeypatch) -> None:
@@ -70,6 +79,30 @@ def test_container_command_has_fixed_isolation_policy(tmp_path, monkeypatch) -> 
         "-B",
         "/workspace/probe.py",
     ]
+
+
+def test_bubblewrap_command_has_fixed_isolation_policy(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(sandbox_module, "_runtime_usable", lambda *args, **kwargs: True)
+    script = tmp_path / "probe.py"
+    script.write_text("print('ok')\n")
+    runner = PythonSandbox(runtime="bubblewrap")
+
+    command = runner.command(tmp_path, script, name="unused")
+
+    assert command[0] == "bwrap"
+    assert "--unshare-net" in command
+    assert "--clearenv" in command
+    assert ["--cap-drop", "ALL"] == command[
+        command.index("--cap-drop") : command.index("--cap-drop") + 2
+    ]
+    assert ["--dir", "/proc"] == command[
+        command.index("/proc") - 1 : command.index("/proc") + 1
+    ]
+    assert "--proc" not in command
+    assert [str(tmp_path.resolve()), "/workspace"] == command[
+        command.index("--bind") + 1 : command.index("--bind") + 3
+    ]
+    assert command[-2:] == ["-B", "/workspace/probe.py"]
 
 
 def test_host_runner_executes_workspace_source(tmp_path) -> None:

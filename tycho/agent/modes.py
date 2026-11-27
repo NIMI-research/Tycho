@@ -1,7 +1,7 @@
 """Declarative specifications for Tycho's orchestration policies and agent graphs.
 
 A `ModeSpec` controls the actor's world-model instructions, model ownership, actor-invoked
-delegation, and harness-triggered repair independently. This keeps the four paper policies explicit
+delegation, and harness-triggered repair independently. This keeps the four policies explicit
 without scattering correlated booleans across the actor and runner.
 """
 
@@ -48,11 +48,31 @@ class ModeSpec:
 #   orchestrator   world-model builder subagent pulled by the actor.
 #   trigger        world-model builder fired automatically by the harness on verifier/outcome triggers.
 MODES: dict[str, ModeSpec] = {
-    "no_world_model": ModeSpec("no_world_model", wm_variant="none", include_builder=False, actor_writes_wm=False),
-    "single":       ModeSpec("single", wm_variant="single", include_builder=False, actor_writes_wm=True),
-    "orchestrator": ModeSpec("orchestrator", wm_variant="orch", include_builder=True, actor_writes_wm=False),
-    "trigger":      ModeSpec("trigger", wm_variant="trigger", include_builder=False, actor_writes_wm=False,
-                             harness_fires_builder=True),
+    "no_world_model": ModeSpec(
+        "no_world_model",
+        wm_variant="none",
+        include_builder=False,
+        actor_writes_wm=False,
+    ),
+    "single": ModeSpec(
+        "single",
+        wm_variant="single",
+        include_builder=False,
+        actor_writes_wm=True,
+    ),
+    "orchestrator": ModeSpec(
+        "orchestrator",
+        wm_variant="orch",
+        include_builder=True,
+        actor_writes_wm=False,
+    ),
+    "trigger": ModeSpec(
+        "trigger",
+        wm_variant="trigger",
+        include_builder=False,
+        actor_writes_wm=False,
+        harness_fires_builder=True,
+    ),
 }
 
 

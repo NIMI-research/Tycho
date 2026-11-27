@@ -1,28 +1,50 @@
-"""Optional observation channels supplied by local deployments.
+"""Plugin entry point for additional observation channels.
 
-The paper artifact uses rendered images and exact text grids. Research deployments may add other
-channels without changing the actor or the public workspace interface.
+The built-in channels are the rendered image and the exact text grid. A module named in
+``TYCHO_OBSERVATION_PLUGIN`` can add further content parts to each frame message. It provides:
+
+    enabled() -> bool                 whether the channel is switched on for this run
+    frame_parts(grid) -> list[dict]   content parts appended to the current frame message
+    HEAVY_PART_KEYS: tuple[str, ...]  keys that mark those parts; only the newest frame message
+                                      keeps them, older copies are dropped by history retention
+
+A part is a provider-neutral dictionary; the transport in use has to understand its key. Without
+the variable no plugin is loaded and every function here is a no-op.
 """
 
 from __future__ import annotations
 
 import importlib
+import os
+
+PLUGIN_ENV = "TYCHO_OBSERVATION_PLUGIN"
 
 
-def _extension():
-    try:
-        return importlib.import_module("tycho.workspace._workspace_extension")
-    except ModuleNotFoundError:
-        return None
+def _plugin():
+    name = os.environ.get(PLUGIN_ENV, "").strip()
+    return importlib.import_module(name) if name else None
 
 
-def grid_embeds_enabled() -> bool:
-    extension = _extension()
-    return bool(extension and extension.grid_embeds_enabled())
+def enabled() -> bool:
+    plugin = _plugin()
+    return bool(plugin is not None and plugin.enabled())
 
 
-def grid_embeds_part(grid, model_dir: str | None = None) -> dict | None:
-    extension = _extension()
-    if extension is None:
-        return None
-    return extension.grid_embeds_part(grid, model_dir)
+def frame_parts(grid) -> list[dict]:
+    """Extra content parts for the frame message of `grid`; empty when no channel is active."""
+    plugin = _plugin()
+    if plugin is None or not plugin.enabled():
+        return []
+    return [part for part in (plugin.frame_parts(grid) or []) if isinstance(part, dict)]
+
+
+def heavy_part_keys() -> tuple[str, ...]:
+    plugin = _plugin()
+    if plugin is None:
+        return ()
+    return tuple(getattr(plugin, "HEAVY_PART_KEYS", ()) or ())
+
+
+def is_plugin_part(part) -> bool:
+    """Whether a content part was contributed by the observation plugin."""
+    return isinstance(part, dict) and any(key in part for key in heavy_part_keys())

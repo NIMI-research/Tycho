@@ -113,12 +113,21 @@ def build_steps(env_rec: dict) -> list:
         if has_any_frame and t.get("frame") is None:
             continue
         completed = t["levels_completed"]
+        previous_was_game_over = bool(steps and steps[-1]["game_over"])
         step = {
             "turn": t["turn"], "action": t["action"], "x": t.get("x"), "y": t.get("y"),
             "state": t["state"], "levels": completed, "level": prev_completed,
+            # A level-completing trace step stores frame[-1], which is already the next level's
+            # initial playable grid. Keep action attribution on the completed level, but label the
+            # displayed frame separately so it is not mistaken for that next level's first action.
+            "frame_level": (
+                completed
+                if completed > prev_completed and t["state"] != "GameState.WIN"
+                else prev_completed
+            ),
             "just_completed": completed > prev_completed or t["state"] == "GameState.WIN",
             "game_over": t["state"] == "GameState.GAME_OVER",
-            "auto_reset": t["action"] == "RESET",
+            "auto_reset": t["action"] == "RESET" and previous_was_game_over,
             "changed": t["frame_changed"], "reasoning": _slim_workspace(t.get("reasoning")),
             "grid": t.get("frame"),   # None on no-viz runs → client renders reasoning-only
         }
@@ -130,6 +139,19 @@ def build_steps(env_rec: dict) -> list:
             step["wm_pred"] = wmp
         steps.append(step)
         prev_completed = completed
+    # Older repair records could contain an attribution shift after a harness-owned RESET. A
+    # repeated action might then pass the equality guard by coincidence, so every step between the
+    # first and last explicit omission marker is unsafe for cognitive review, not just the marked
+    # mismatches themselves. Include the step immediately after the last mismatch too: with the
+    # known one-turn RESET shift, that is the final replayed step whose action can match by chance
+    # before live reasoning resumes.
+    omitted = [
+        i for i, step in enumerate(steps)
+        if (step.get("reasoning") or {}).get("resume_reasoning_omitted")
+    ]
+    if omitted:
+        for i in range(omitted[0], min(len(steps), omitted[-1] + 2)):
+            steps[i]["repair_attribution_uncertain"] = True
     if not already_slim:
         _dedup_contents(steps)
         _dedup_versions(steps)
@@ -147,7 +169,7 @@ HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>ARC-AGI-3 rep
    --tx:#d2dce8; --tx-dim:#9aa7b8; --tx-faint:#6e7a89;
    --accent:#5ad1c0; --accent-dim:#2e6f67; --accent2:#7aa2ff;
    --good:#5ff0a0; --good-bg:#10301d; --warn:#ffb454; --bad:#ff7a85; --bad-bg:#3a1518;
-   --gold:#ffd24a; --scribe:#6cf;
+   --gold:#ffd24a; --boundary:#6cf;
  }
  *,*::before,*::after{box-sizing:border-box}
  html,body{height:100%;min-width:0}
@@ -238,11 +260,11 @@ HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>ARC-AGI-3 rep
  /* per-action chips WRAP (flex) so a CLICK game's many ACTION6(r,c) candidates don't widen the column */
  .agfwrap{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px;max-width:100%;min-width:0}
  .call.bcall{border-left:3px solid var(--gold);background:rgba(255,210,74,0.04)}
- .call.scall{border-left:3px solid var(--scribe);background:rgba(102,204,255,0.04)}
+ .call.boundarycall{border-left:3px solid var(--boundary);background:rgba(102,204,255,0.04)}
  .agtag{display:inline-block;padding:1px 7px;margin-right:4px;border-radius:9px;font-size:11px;font-weight:600;border:1px solid var(--line)}
  .agtag.actor{background:var(--accent-dim);color:var(--tx)}
  .agtag.builder{background:rgba(255,210,74,0.12);color:var(--gold);border-color:#6a5300}
- .agtag.scribe{background:rgba(102,204,255,0.12);color:var(--scribe);border-color:#246}
+ .agtag.boundary{background:rgba(102,204,255,0.12);color:var(--boundary);border-color:#246}
  /* transcript */
  .call{border:1px solid var(--line-soft);border-radius:7px;margin:9px 0;padding:7px 10px;background:var(--bg-panel);min-width:0;overflow-wrap:anywhere}
  .call>.hd{font-size:11px;color:var(--accent);font-weight:600;margin-bottom:3px}
@@ -377,14 +399,35 @@ const KNOWN_KEYS = new Set(['predicted_frame','world_model_code','code','plan','
   'goal_hypothesis','goal_confidence','outcome_hypothesis','outcome_confidence','cells_highlight','objects','mechanics','stats','llm_calls',
   't','calls','src','planner_error',
   'tool_choice','tracker','cognitive_trace','predicted_effect',
-  'tool_trace','beliefs','workspace']);                           // Tycho
+  'tool_trace','beliefs','workspace',
+  'resume_reasoning_omitted','reason','prior_t','prior_committed_action','replay_action',
+  'terminal_meta_reflection']); // Tycho
 const PANELS = [
  s=>s.just_completed?`<div class="win">✓ LEVEL ${s.level+1} COMPLETED (observable goal-reached)</div>`:'',
  s=>s.game_over?`<div class="lose">✕ GAME OVER after ${esc(s.action)} — terminal frame; automatic RESET follows</div>`:'',
  s=>s.auto_reset?`<div class="resetnote">↻ automatic RESET after GAME_OVER — this frame is a fresh playable state, not ordinary action dynamics</div>`:'',
+ s=>s.just_completed && s.frame_level!==s.level
+   ?`<div class="resetnote">Boundary frame: ${esc(s.action)} was the final action of level ${s.level+1}, but the grid shown on the left is the initial playable frame of level ${s.frame_level+1}. The first decision made from this new grid is the next trace step.</div>`:'',
+ s=>{const r=s.reasoning||{}; if(!s.repair_attribution_uncertain)return'';
+   const exact=r.resume_reasoning_omitted;
+   let body=exact
+     ?`This action and frame were deterministically replayed from the action journal, but no trustworthy model reasoning can be attached.`
+     :`This step lies inside a repaired/replayed span with known reasoning-attribution shifts. An action-name match may be coincidental, so the displayed reasoning is not trustworthy.`;
+   if(exact) body+=`<details><summary>alignment diagnostic</summary><pre>${esc(JSON.stringify({reason:r.reason,prior_t:r.prior_t,prior_committed_action:r.prior_committed_action,replay_action:r.replay_action},null,2))}</pre></details>`;
+   return `<div class="resetnote">Repair/replay trace gap: ${body} Do not infer model behavior from this step.</div>`;},
+ s=>{const r=s.reasoning||{}, calls=r.llm_calls||[];
+   if(!r.commit_id || !(Number(r.commit_index)>0) || calls.length)return'';
+   const origin=DATA().findIndex(st=>((st.reasoning||{}).commit_id===r.commit_id)&&Number((st.reasoning||{}).commit_index||0)===0);
+   const jump=origin>=0?` <a href="#" onclick="setStep(${origin});return false">open originating reasoning</a>`:'';
+   return `<div class="panel k"><i>No new LLM call: this is item ${Number(r.commit_index)+1}/${r.commit_length||'?'} of ${esc(r.commit_id)}, executing a previously committed sequence.</i>${jump}</div>`;},
+ s=>{const m=(s.reasoning||{}).terminal_meta_reflection; if(!m)return'';
+   const body=m.content?`<pre>${esc(m.content)}</pre>`:`<div class="k">${esc(m.error||m.status||'no content')}</div>`;
+   return `<div class="panel"><h4>terminal harness-friction reflection</h4>${body}</div>`;},
  // frame shown is the RESULT of the action (harness records post-action); label it so
  // turn 1 doesn't read as "an action already happened on the initial frame".
- s=>`<div><span class="k">level</span> <span class="v">${s.level+1}</span>  <span class="k">frame after</span> <span class="v">${s.action}</span>`
+ s=>`<div><span class="k">action level</span> <span class="v">${s.level+1}</span>`
+    +(s.frame_level!==s.level?` <span class="k">displayed frame level</span> <span class="v">${s.frame_level+1}</span>`:'')
+    +`  <span class="k">frame after</span> <span class="v">${s.action}</span>`
     +(s.x!=null?` @(${s.x},${s.y})`:'')+`  <span class="k">state</span> <span class="v">${s.state.replace('GameState.','')}</span>`
     +`  <span class="k">changed</span> <span class="v">${s.changed}</span>`
     +(s.reasoning&&s.reasoning.planner_error?` <span class="err">planner_error</span>`:'')+`</div>`,
@@ -516,39 +559,74 @@ function sysPromptFor(calls, c){
  for(const x of calls){ const p=x.system_prompt; if(p && wantB(p)===isB) return p; }
  return null;   // none of the right kind recorded this turn (legacy data) → caller shows a note
 }
+function renderRecordedTraceFallback(s){
+ const r=s.reasoning||{}, tr=r.tool_trace||[];
+ const td=r.token_delta||r.token_stats||{};
+ const meta=[];
+ if(r.calls!=null) meta.push(`${r.calls} cumulative call${r.calls===1?'':'s'}`);
+ if(td.latency_ms) meta.push(`${(td.latency_ms/1000).toFixed(1)}s model time`);
+ if(td.tokens_in||td.tokens_out) meta.push(`${fmtTok(td.tokens_in||0)} in / ${fmtTok(td.tokens_out||0)} out`);
+ let h=`<div class="panel"><h4>recorded action trace</h4>`
+   +`<div class="k">Full per-call prompts, reasoning, and responses were not recorded for this run.</div>`;
+ if(meta.length) h+=`<div class="lbl" style="text-transform:none">${meta.join(' · ')}</div>`;
+ if(r.src) h+=`<div><span class="k">action source</span> <span class="v">${esc(r.src)}</span></div>`;
+ if(r.environment_action) h+=`<div><span class="k">selected action</span> <span class="v">${esc(JSON.stringify(r.environment_action))}</span></div>`;
+ if(r.commit_id){
+   h+=`<div><span class="k">commit</span> <span class="v">${esc(r.commit_id)}</span>`
+     +` <span class="k">${Number(r.commit_index||0)+1}/${r.commit_length||1}${r.queued_action?' · queued':''}</span></div>`;
+ }
+ if(r.previous_commit_result){
+   h+=`<details><summary>previous commitment result</summary><pre>${esc(JSON.stringify(r.previous_commit_result,null,2))}</pre></details>`;
+ }
+ h+=`</div>`;
+ if(!tr.length) return h+`<div class="panel k"><i>No tool trace was retained for this action.</i></div>`;
+ h+=`<div class="panel"><h4>tool activity before action (${tr.length})</h4>`;
+ tr.forEach((t,idx)=>{
+   const args=JSON.stringify(t.args||{},null,2);
+   const result=String(t.result==null?'':t.result);
+   const clippedArgs=args.length>12000?args.slice(0,12000)+'\n… [truncated]':args;
+   const clippedResult=result.length>12000?result.slice(0,12000)+'\n… [truncated]':result;
+   h+=`<details${idx===tr.length-1?' open':''}><summary>${idx+1}. ${esc(t.tool||'tool')}`
+     +(t.duration_ms!=null?` <span class="k">· ${t.duration_ms}ms</span>`:'')
+     +(t.committed?` <span class="v">· committed</span>`:'')+`</summary>`
+     +`<span class="lbl">arguments</span><pre>${esc(clippedArgs)}</pre>`
+     +(clippedResult?`<span class="lbl">result</span><pre>${esc(clippedResult)}</pre>`:'')
+     +`</details>`;
+ });
+ return h+`</div>`;
+}
 function renderTranscript(s){
  const calls=(s.reasoning&&s.reasoning.llm_calls)||[];
- if(!calls.length) return '';
+ if(!calls.length) return renderRecordedTraceFallback(s);
  let h='';
  // Actor system prompt + tool definitions are collapsible. Show only a genuine actor (non-
  // builder) prompt here; never fall back to the builder prompt (that bug made every actor turn
  // look like a BUILDER prompt). Legacy runs that didn't record an actor prompt → show a note.
  const actorSys=calls.find(c=>c.system_prompt && !/WORLD-MODEL BUILDER/.test(c.system_prompt));
- // tools are recorded on the first call of EACH agent role — pick the actor's (non-builder) and
- // the builder's separately so BOTH tool sets are inspectable (the builder's was invisible before).
- const actorTools=(calls.find(c=>c.tools && c.call_type!=='builder')||{}).tools;
+ // A boundary callback is the same actor with a deliberately narrower tool set. Keep that set
+ // separate so it is not mislabeled as the ordinary action-decision tool surface.
+ const isBoundaryCall=c=>c.call_type==='level_boundary'||c.call_type==='level_summary';
+ const actorTools=(calls.find(c=>c.tools && c.call_type!=='builder' && !isBoundaryCall(c))||{}).tools;
+ const boundaryTools=(calls.find(c=>c.tools && isBoundaryCall(c))||{}).tools;
  const builderTools=(calls.find(c=>c.tools && c.call_type==='builder')||{}).tools;
  const toolsBlock=(label, tools)=>{
    if(!tools) return '';
    let s=`<span class="lbl">${label} tools (${tools.length}) — structured definitions sent to the model</span>`;
-   for(const t of tools){const wire={name:t.name, description:t.description, inputSchema:t.schema||null};
+   for(const t of tools){const wire={name:t.name, description:t.description, input_schema:t.schema||null};
      s+=`<details><summary>${esc(t.name)}</summary><pre>${esc(JSON.stringify(wire,null,2))}</pre></details>`;}
    return s;
  };
  // Per-turn instrumentation: sum latency and tokens across this turn's calls.
  const tot=calls.reduce((a,c)=>({ms:a.ms+(c.latency_ms||0),ti:a.ti+(c.tokens_in||0),to:a.to+(c.tokens_out||0)}),{ms:0,ti:0,to:0});
  const secs=(tot.ms/1000).toFixed(1);
- // PER-TURN AGENT BANNER (orchestration framework): which AGENTS were active this turn. Derived
- // from the call_type set (freeform/builder/level_summary) — actor always; 🔧 builder if it fired
- // (orchestrator pull or harness trigger); 📝 scribe on level-completion turns. builder_runs (emitted
- // by the harness) carries the trigger reason when present.
- const ctypes=new Set(calls.map(c=>c.call_type||'freeform'));
+ // PER-TURN AGENT BANNER (orchestration framework): which agents were active this turn. A
+ // level_boundary is the actor-owned callback; level_summary remains for historical traces.
  const nBcall=calls.filter(c=>c.call_type==='builder').length;
- const nScribe=calls.filter(c=>c.call_type==='level_summary').length;
+ const nBoundary=calls.filter(isBoundaryCall).length;
  const bruns=(s.reasoning&&s.reasoning.builder_runs)||[];
  const agentParts=[`<span class="agtag actor">actor</span>`];
  if(nBcall||bruns.length) agentParts.push(`<span class="agtag builder">🔧 builder ×${nBcall||bruns.length}</span>`);
- if(nScribe) agentParts.push(`<span class="agtag scribe">📝 scribe (level summary)</span>`);
+ if(nBoundary) agentParts.push(`<span class="agtag boundary">actor boundary consolidation ×${nBoundary}</span>`);
  h+=`<div class="lbl" style="text-transform:none">agents active this turn: ${agentParts.join(' ')}`
    +(bruns.length&&bruns[0].reason?` <span class="k">— builder fired: ${esc((bruns[0].reason||'').slice(0,80))}</span>`:'')+`</div>`;
  // AGENT FILTER + BUILDER NAVIGATION (orchestrator runs): the actor and the world-model
@@ -562,8 +640,7 @@ function renderTranscript(s){
    const btn=(v,lab)=>`<span class="agf ${F===v?'on':''}" onclick="setAgentF('${v}')">${lab}</span>`;
    const prevB=builderTurns.filter(j=>j<i).pop(), nextB=builderTurns.find(j=>j>i);
    const jb=(j,lab)=> j!=null?`<span class="agf" onclick="setStep(${j})">${lab}</span>`:`<span class="agf" style="opacity:.4">${lab}</span>`;
-   const hasScribe=DATA().some(st=>((st.reasoning&&st.reasoning.llm_calls)||[]).some(c=>c.call_type==='level_summary'));
-   h+=`<div class="lbl" style="text-transform:none">agent view: ${btn('all','all')}${btn('actor','actor')}${btn('builder','🔧 builder')}${hasScribe?btn('scribe','📝 scribe'):''}`
+   h+=`<div class="lbl" style="text-transform:none">agent view: ${btn('all','all')}${btn('actor','actor')}${btn('builder','🔧 builder')}`
      +`  ·  builder invoked on ${builderTurns.length} turn(s): ${jb(prevB,'◀ prev')}${jb(nextB,'next ▶')}`
      +(nB?` <b style="color:var(--gold)">— THIS turn has ${nB} builder call(s)</b>`
          :` <span class="k">— not this turn; jump to one</span>`)+`</div>`;
@@ -573,11 +650,12 @@ function renderTranscript(s){
  // Switching the 'agent view' filter above changes the transcript filter below, but the prompts
  // shown here always include both — they're static per-run, not per-turn.
  const sysp=(actorSys||{}).system_prompt;
- if(sysp||actorTools||builderTools){
+ if(sysp||actorTools||boundaryTools||builderTools){
    h+=`<details><summary>system prompt & tools (per agent — actor + builder)</summary>`;
    if(sysp) h+=`<span class="lbl">actor system prompt</span><pre>${esc(sysp)}</pre>`;
    else h+=`<span class="lbl">actor system prompt</span><div class="k" style="font-size:11px">(actor prompt not recorded in this run — see per-call prompts below; builder prompt shown on 🔧 builder calls)</div>`;
    h+=toolsBlock('actor', actorTools);
+   h+=toolsBlock('actor boundary callback', boundaryTools);
    h+=toolsBlock('🔧 builder', builderTools);   // the world-model subagent's toolset (when invoked this turn)
    h+=`</details>`;
  }
@@ -589,7 +667,7 @@ function renderTranscript(s){
  // whole growing conversation. Reconstruct it from captured deltas+responses so the full
  // context the model accumulated through THIS turn is inspectable for prompt-design work.
  // NOTE: this is the LOGICAL conversation; at send time _truncate_old_grids strips heavy
- // payloads (images, grid-embeds, big text >1500 chars) older than TYCHO_GRID_KEEP turns, so
+ // payloads (images, big text >1500 chars) older than TYCHO_GRID_KEEP turns, so
  // the real wire prompt is SMALLER for old frames. Use this to study content/flow; the
  // per-call token counts above reflect what was actually billed.
  h+=`<details class="fullctx"><summary>▸ full rolling context sent this turn (reconstructed — click)</summary>`
@@ -597,22 +675,22 @@ function renderTranscript(s){
    +`Pre-truncation: old frames appear in full here, but on the wire heavy payloads (images, big grids) older than the keep-window (~3 turns) are elided.</div>`
    +`<pre>${esc(fullContextUpTo(i))}</pre></details>`;
  const AF=window._agentF||'all';
- // three-way agent filter: builder (call_type=='builder'), scribe (=='level_summary'), actor (rest).
- const roleOf=c=>c.call_type==='builder'?'builder':(c.call_type==='level_summary'?'scribe':'actor');
+ // Boundary consolidation is performed by the actor and therefore stays in the actor view.
+ const roleOf=c=>c.call_type==='builder'?'builder':'actor';
  const keep=c=>AF==='all'||roleOf(c)===AF;
  calls.forEach((c,idx)=>{
-   if(!keep(c)) return;            // agent filter (actor / builder / scribe)
+   if(!keep(c)) return;            // agent filter (actor / builder)
    const isB=c.call_type==='builder';
-   const isScribe=c.call_type==='level_summary';
+   const isBoundary=isBoundaryCall(c);
    // Label by the reasoning kind recorded with this call; do not infer it from provider names.
    const rkind=reasoningKind({kind:c.reasoning_kind});
    const rlabel=KIND_LABEL[rkind]||'reasoning';
    const meta=[]; if(c.latency_ms!=null)meta.push((c.latency_ms/1000).toFixed(1)+'s');
    if(c.tokens_in||c.tokens_out)meta.push(fmtTok(c.tokens_in||0)+'→'+fmtTok(c.tokens_out||0)+' tok');
    // builder calls get a gold left-border + 🔧 tag so the subagent's work is visually obvious.
-   h+=`<div class="call${isB?' bcall':''}${isScribe?' scall':''}"><div class="hd">▸ call ${idx+1}: `
+   h+=`<div class="call${isB?' bcall':''}${isBoundary?' boundarycall':''}"><div class="hd">▸ call ${idx+1}: `
       +(isB?`<span style="color:var(--gold)">🔧 ${esc(c.call_type)} (world-model subagent)</span> `
-       :isScribe?`<span style="color:var(--scribe,#6cf)">📝 scribe (boundary consolidation)</span> `
+       :isBoundary?`<span style="color:var(--boundary,#6cf)">actor boundary consolidation</span> `
        :`${esc(c.call_type||'call')} `)
      +`<span class="k">${esc(c.model||'')}${c.effort?' · effort '+esc(c.effort):''}${meta.length?' · '+meta.join(' · '):''}</span>`
      +(c.has_image?` <span class="k">📎 frame image attached (shown in the grid panel ←)</span>`:``)+`</div>`;
@@ -974,7 +1052,7 @@ function gsel(){const sel=document.getElementById('game');sel.innerHTML='';
   let rt; if(mt0.wall_clock_s){rt=`${fmtH(mt0.wall_clock_s)} elapsed`
     +(mt0.workers?` · ${mt0.workers}-way · ${fmtH(compute)} compute`:'');}
   else{rt=`${fmtH(compute)} compute`+(mt0.workers?` (${mt0.workers}-way)`:'')+`<span class="k"> · elapsed n/a</span>`;}
-  // Token spend and public-list USD-equivalent cost. Unknown model prices omit the cost field.
+  // Token spend and list-price cost in USD. Unknown model prices omit the cost field.
   const tin=MANIFEST.reduce((a,m)=>a+(m.tok_in||0),0), tout=MANIFEST.reduce((a,m)=>a+(m.tok_out||0),0);
   const haveCost=MANIFEST.some(m=>m.cost!=null);
   const cost=MANIFEST.reduce((a,m)=>a+(m.cost||0),0);
@@ -985,10 +1063,10 @@ function gsel(){const sel=document.getElementById('game');sel.innerHTML='';
   const haveCO=MANIFEST.some(m=>m.cost_cacheon!=null);
   let tokpart='';
   if(tin||tout){tokpart=` · <b>${fmtTok(tin)}</b> in / <b>${fmtTok(tout)}</b> out`
-    +(haveCost?` · <b title="published API list-price equivalent. ${cached?'Cache-priced from recorded cache usage.':'NO-CACHE upper bound; the cache-on estimate assumes prefix reuse.'}">~$${cost.toFixed(2)}</b> <span class="k">list${cached?'':' (no-cache max)'}</span>`:'')
+    +(haveCost?` · <b title="list-price cost. ${cached?'Cache-priced from recorded cache usage.':'NO-CACHE upper bound; the cache-on estimate assumes prefix reuse.'}">~$${cost.toFixed(2)}</b> <span class="k">list${cached?'':' (no-cache max)'}</span>`:'')
     // cache-on equivalent: what the SAME run would cost with prompt caching on (per-turn delta priced
     // at base, repeated prefix at cache-read 0.1×). Only shown when it differs from the actual (i.e.
-    // the run was no-cache) — the comparable-to-leaderboard number. Labeled an estimate.
+    // the run was no-cache). Labeled an estimate.
     +((haveCO&&!cached&&Math.abs(costCO-cost)>0.01)?` <span class="k" title="estimate for the same recorded calls with per-turn new tokens at base price and repeated prefixes at the model's cache-read price">(~$${costCO.toFixed(2)} cache-on est)</span>`:'');}
   // WM/PLANNING COVERAGE: over all COMPLETED levels across games, the share with a correct final-model
   // world model (sim_accuracy==1.0) and the share the planner found a path for. Summed client-side from
@@ -1056,7 +1134,7 @@ function play(){if(timer){clearInterval(timer);timer=null;return;}timer=setInter
 // World-model impact panel under the grid. world_model.py itself lives in the
 // workspace browser, cols 3+4). This surfaces the model's IMPACT: (1) verify accuracy this step;
 // (2) the prediction-vs-reality audit — where the model's predicted next grid DIFFERED from what we
-// then actually observed (the actionable signal for latent-state / transition-function inference).
+// then actually observed (the actionable signal for hidden-state / transition-function inference).
 function _wsContents(s){const w=s&&s.reasoning&&s.reasoning.workspace; return (w&&w.contents)||{};}
 function parseGridText(txt){
  if(typeof txt!=='string') return null;
@@ -1143,10 +1221,10 @@ function renderWmPanel(s, i){
  const hasPlan=s.wm_pred&&s.wm_pred.plan&&s.wm_pred.plan.length;
  if(acc===null && diff===null && !outcome && !hasPlan){ el.innerHTML=''; return; }   // no model signal this step
  let h='<div class="wmhdr"><span class="lbl" style="text-transform:none">world-model impact</span>';
- if(acc!==null) h+=`<span class="wmacc" title="model verify ${esc(accLbl)} at this step; simulation_acc accepts bounded observation_variants when present">${esc(accLbl)} ${acc<=1?acc.toFixed(3):acc.toFixed(0)}</span>`;
+ if(acc!==null) h+=`<span class="wmacc" title="model verify ${esc(accLbl)} at this step; simulation accuracy accepts per-cell UNKNOWN abstention in the canonical render">${esc(accLbl)} ${acc<=1?acc.toFixed(3):acc.toFixed(0)}</span>`;
  if(r.verify && r.verify.variant_used){
    const strict=r.verify.strict_simulation_accuracy;
-   h+=`<span class="wmacc" title="observation_variants accepted ${r.verify.variant_used} transition(s); strict canonical render accuracy=${strict}">variants ${r.verify.variant_used}</span>`;
+   h+=`<span class="wmacc" title="legacy artifact: alternate renders accepted ${r.verify.variant_used} transition(s); current Tycho uses one canonical render; strict accuracy=${strict}">legacy variants ${r.verify.variant_used}</span>`;
  }
  if(r.verify && (r.verify.unknown_used || (r.verify.prediction_coverage!=null && r.verify.prediction_coverage<0.999))){
    const cov=r.verify.prediction_coverage;
@@ -1168,9 +1246,9 @@ function renderWmPanel(s, i){
      else if(outcome.terminal_render_ok===false) why='terminal render';
      const tcov=outcome.terminal_render_prediction_coverage;
      const tcstat=outcome.terminal_render_coverage_status || (tcov==null?'unobserved':(+tcov<=0?'vacuous':(+tcov<0.999?'partial':'complete')));
-     const tvar=outcome.terminal_render_variant_used||0, tunk=outcome.terminal_render_unknown_used||0;
-     const renderNote=(tvar||tunk)?` · terminal render ${tcstat}`:'';
-     h+=`<span class="${ok?'wmok':'wmbad'}" title="outcome() returns ongoing, level_complete, or game_over. level_complete_on_terminal=${lct}, level_complete_on_nonterminal=${lcnt}, game_over_on_death=${got}, game_over_on_nonterminal=${gont}; terminal_render_coverage=${tcov}; terminal_render_coverage_status=${tcstat}; terminal variants=${tvar}; terminal UNKNOWN accepts=${tunk}">`
+     const legacyTvar=outcome.terminal_render_variant_used||0, tunk=outcome.terminal_render_unknown_used||0;
+     const renderNote=(legacyTvar||tunk)?` · terminal render ${tcstat}`:'';
+     h+=`<span class="${ok?'wmok':'wmbad'}" title="outcome() returns ongoing, level_complete, or game_over. level_complete_on_terminal=${lct}, level_complete_on_nonterminal=${lcnt}, game_over_on_death=${got}, game_over_on_nonterminal=${gont}; terminal_render_coverage=${tcov}; terminal_render_coverage_status=${tcstat}; legacy terminal variant accepts=${legacyTvar}; current Tycho uses one canonical render; terminal UNKNOWN accepts=${tunk}">`
        +`${ok?('✓ outcome verified'+renderNote):('⚠ outcome '+(why||'wrong'))}</span>`;
    }else{
      const ft=outcome.fires_on_terminal, fnt=outcome.fires_on_nonterminal;
@@ -1238,8 +1316,14 @@ function draw(){
    pw.style.display='block'; drawGrid(document.getElementById('cvp'),resetGameOver,null);
    pw.lastElementChild.textContent='◀ observed GAME_OVER terminal frame — vs automatic RESET fresh frame on the left';
  } else if(isGrid(completedTerm)){
+   // On a final-level WIN no level is entered, so the engine appends nothing after the terminal:
+   // the trace grid on the left IS that terminal, not a "next playable frame" (there is none).
+   // Only a real level ADVANCE puts the new level's opening board in the trace's frame[-1] slot.
+   const advanced = s.state!=='GameState.WIN';
    pw.style.display='block'; drawGrid(document.getElementById('cvp'),completedTerm,null);
-   pw.lastElementChild.textContent=`◀ completed level (L${s.level}) observed TERMINAL frame — vs engine's next playable frame on the left`;
+   pw.lastElementChild.textContent = advanced
+     ? `◀ completed level (L${s.level}) observed TERMINAL frame — vs engine's next playable frame on the left`
+     : `◀ completed level (L${s.level}) observed TERMINAL frame — final level WIN, so the engine appended no next frame (same grid on the left)`;
  } else if(atBoundary){
    const term=terminalGridForBoundary(s);
    const prev=term || DATA()[i-1].grid;
@@ -1257,12 +1341,15 @@ function draw(){
  document.getElementById('bar').innerHTML=`${esc(G)}  step ${i+1}/${D.length}  turn ${s.turn}`
    +(_liveG?`  <span class="livebadge">● IN PROGRESS — partial (last completed level); refresh for newer</span>`:'');
  const mx=Math.max(...D.map(x=>x.levels));
- document.getElementById('lvlbar').innerHTML=`<span class="v">LEVEL ${s.level+1}</span> <span class="k">(${mx} done this run)</span>`;
+ document.getElementById('lvlbar').innerHTML=`<span class="v">LEVEL ${s.frame_level+1} FRAME</span>`
+   +(s.frame_level!==s.level?` <span class="k">(result of level ${s.level+1}'s final action)</span>`:'')
+   +` <span class="k">(${mx} done this run)</span>`;
  const hasWorkspace = !!(s.reasoning && s.reasoning.workspace);
  // Center column: status plus the Tycho transcript when workspace evidence is available.
  const chat=document.getElementById('col-chat');
- let mid = PANELS[0](s)+PANELS[1](s)+PANELS[2](s)+PANELS[3](s);
- mid += hasWorkspace ? renderTranscript(s) : PANELS.slice(4).map(p=>p(s)).join('');
+ const STATUS_PANEL_COUNT=8;
+ let mid = PANELS.slice(0,STATUS_PANEL_COUNT).map(p=>p(s)).join('');
+ mid += hasWorkspace ? renderTranscript(s) : PANELS.slice(STATUS_PANEL_COUNT).map(p=>p(s)).join('');
  chat.innerHTML=mid;
  chat.scrollTop=0;
  // COL 3 (tree) + COL 4 (file content) — Tycho only
@@ -1283,7 +1370,7 @@ def _env_token_cost(env: dict, model: str):
                       context, no cache buckets) this is the NO-CACHE upper bound — every turn re-sends
                       the growing history at full base-input price.
       cost_cacheon  = an ESTIMATE of what the SAME run would cost with prompt caching ON, so it is
-                      comparable to leaderboard figures from cache-using runs. Model: per turn you pay
+                      comparable to figures from cache-using runs. Model: per turn you pay
                       base price only on the NEW prompt tokens since the previous call (the delta) and
                       cache-read price (~0.1× base) on the repeated prefix; output is unchanged. This
                       is a near-LOWER-bound (assumes near-perfect prefix reuse). When the run ALREADY

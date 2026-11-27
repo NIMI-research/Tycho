@@ -25,9 +25,10 @@ can keep exploring or reason directly.
 
 ## Extension Points
 
-The agent imports only `tycho.serving.llm_client`. Additional transports can implement the same
-interface through `TYCHO_LLM_PLUGIN`; worker placement and operational metadata can be extended
-through `TYCHO_RUNNER_PLUGIN`. Neither extension point changes prompts, action policy, or scoring.
+The agent imports only `tycho.serving.llm_client`. There are four optional extension points, each
+a module named in an environment variable: `TYCHO_LLM_PLUGIN` (additional backends),
+`TYCHO_RUNNER_PLUGIN` (run hooks), `TYCHO_CONFIG_PLUGIN` (configuration keys) and
+`TYCHO_OBSERVATION_PLUGIN` (observation channels).
 
 ## Integrity and Isolation
 

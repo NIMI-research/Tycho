@@ -5,7 +5,7 @@ planner recommendation when the tool result containing it appears before a
 committed take_action in the same harness turn.
 
 Usage:
-  python -m tycho.harness.planner_follow_diagnostics results/opus48_single_s0_v2
+  python -m tycho.harness.planner_follow_diagnostics results/<run>
 """
 from __future__ import annotations
 
@@ -154,8 +154,12 @@ def _step_action(step: dict) -> Action | None:
     """Prefer the committed tool call over denormalized top-level trace fields."""
     trace = ((step.get("reasoning") or {}).get("tool_trace") or [])
     for tool in reversed(trace):
-        if tool.get("tool") == "take_action" and tool.get("committed"):
-            action = _args_action(tool.get("args"))
+        if tool.get("tool") in ("take_action", "commit_actions") and tool.get("committed"):
+            args = tool.get("args") or {}
+            if tool.get("tool") == "commit_actions":
+                actions = args.get("actions")
+                args = actions[0] if isinstance(actions, list) and actions else {}
+            action = _args_action(args)
             if action is not None:
                 return action
     return _args_action({
@@ -222,8 +226,12 @@ def analyze_run(
             trace = ((step.get("reasoning") or {}).get("tool_trace") or [])
             committed = []
             for i, tool in enumerate(trace):
-                if tool.get("tool") == "take_action" and tool.get("committed"):
-                    actual = _args_action(tool.get("args"))
+                if tool.get("tool") in ("take_action", "commit_actions") and tool.get("committed"):
+                    args = tool.get("args") or {}
+                    if tool.get("tool") == "commit_actions":
+                        actions = args.get("actions")
+                        args = actions[0] if isinstance(actions, list) and actions else {}
+                    actual = _args_action(args)
                     if actual:
                         committed.append((i, actual))
             if not committed:

@@ -3,7 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
+from tycho.harness.animation_evidence import numeric_animation_summary
 from tycho.workspace.workspace import GameWorkspace
 
 
@@ -54,6 +56,7 @@ def test_animation_event_persists_all_frames_and_selected_keyframes(tmp_path: Pa
         action="ACTION1",
         frames=_frames(n=5),
         selected_indices=[0, 4],
+        numeric_summary=numeric_animation_summary(_frames(n=5)),
         keep_per_level=5,
     )
 
@@ -73,6 +76,7 @@ def test_animation_event_persists_all_frames_and_selected_keyframes(tmp_path: Pa
     assert events[0]["directory"] == "level_0/animation_001_ACTION1"
     assert "features" not in events[0]
     assert "frame_paths" not in events[0]
+    assert events[0]["numeric_summary"]["frame_changed_cells_vs_first"] == [0, 8, 8, 8, 4]
 
     detailed = wmlib.animation_index(str(ws.dir), level=0, turn=1, details=True)
     assert detailed[0]["frame_paths"] == [
@@ -158,6 +162,16 @@ def test_reset_archives_animation_evidence_with_its_attempt(tmp_path: Path) -> N
     archived = wmlib.animation_index(attempt["root"])
     assert len(archived) == 1
     assert len(wmlib.animation_grids(archived[0], root=attempt["root"])) == 3
+    # The archived event carries its root, so it loads without repeating root=.
+    assert archived[0]["root"] == attempt["root"]
+    assert len(wmlib.animation_grids(archived[0])) == 3
+    assert len(wmlib.animation_grids(archived[0], keyframes=True)) == 2
+    # An explicit root still wins, and a bare directory string still needs one.
+    assert len(wmlib.animation_grids(archived[0]["directory"], root=attempt["root"])) == 3
+    with pytest.raises(FileNotFoundError, match="root=<attempt root>"):
+        wmlib.animation_grids(archived[0], root=str(ws.dir))
+    with pytest.raises(FileNotFoundError, match=r"searched under root='\.'.*root=<attempt root>"):
+        wmlib.animation_grids(archived[0]["directory"])
     note = ws.read_file("notes/animation_evidence.md")
     assert "frames: attempts/level_0_attempt_000/level_0/animation_099_ACTION1" in note
 
@@ -175,3 +189,5 @@ def test_reset_archives_animation_evidence_with_its_attempt(tmp_path: Path) -> N
     assert [(event["turn"], event["directory"]) for event in live] == [
         (1, "level_0/animation_001_ACTION1")
     ]
+    assert live[0]["root"] == str(ws.dir)
+    assert len(wmlib.animation_grids(live[0])) == 3

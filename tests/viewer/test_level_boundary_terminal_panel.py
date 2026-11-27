@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from tycho.viewer.viz import build_steps
+
 
 VIZ = Path(__file__).resolve().parents[2] / "tycho" / "viewer" / "viz.py"
 
@@ -42,12 +44,86 @@ def _check_boundary_terminal_source() -> dict[str, bool]:
             "terminal evidence not captured in this legacy record" in src
             and "const prev=DATA()[i-1].grid;   // the prior level's terminal frame" not in src
         ),
+        "boundary_distinguishes_action_and_frame_levels": (
+            "Boundary frame:" in src
+            and "displayed frame level" in src
+            and "The first decision made from this new grid is the next trace step." in src
+        ),
+        "commit_continuation_links_originating_reasoning": (
+            "No new LLM call:" in src
+            and "open originating reasoning" in src
+        ),
+        "repair_gap_is_explicitly_unreviewable": (
+            "Repair/replay trace gap:" in src
+            and "Do not infer model behavior from this step." in src
+            and "repair_attribution_uncertain" in src
+            and "An action-name match may be coincidental" in src
+        ),
+        "boundary_call_is_labeled_as_actor_not_scribe": (
+            "actor boundary consolidation" in src
+            and "actor boundary callback" in src
+            and "c.call_type==='level_boundary'" in src
+            and "c.call_type==='level_summary'" in src
+            and "scribe (boundary consolidation)" not in src
+            and "btn('scribe'" not in src
+        ),
     }
 
 
 def test_level_boundary_terminal_panel() -> None:
     failed = [name for name, passed in _check_boundary_terminal_source().items() if not passed]
     assert not failed
+
+
+def test_build_steps_labels_next_level_grid_without_reattributing_action() -> None:
+    steps = build_steps({
+        "trace": [{
+            "turn": 13,
+            "action": "ACTION6",
+            "x": 38,
+            "y": 38,
+            "state": "GameState.NOT_FINISHED",
+            "levels_completed": 1,
+            "frame_changed": True,
+            "reasoning": {
+                "level": 0,
+                "turn_in_level": 12,
+                "commit_id": "commit_00004",
+                "commit_index": 4,
+                "commit_length": 5,
+            },
+            "frame": [[0]],
+        }]
+    })
+
+    assert steps[0]["level"] == 0
+    assert steps[0]["frame_level"] == 1
+    assert steps[0]["just_completed"] is True
+
+
+def test_build_steps_marks_entire_historical_repair_attribution_gap() -> None:
+    trace = []
+    for turn in range(1, 6):
+        reasoning = {"t": turn - 1}
+        if turn in (2, 4):
+            reasoning = {
+                "t": turn - 1,
+                "resume_reasoning_omitted": True,
+            }
+        trace.append({
+            "turn": turn,
+            "action": "ACTION1",
+            "state": "GameState.NOT_FINISHED",
+            "levels_completed": 0,
+            "frame_changed": True,
+            "reasoning": reasoning,
+            "frame": [[turn]],
+        })
+
+    steps = build_steps({"trace": trace})
+
+    assert "repair_attribution_uncertain" not in steps[0]
+    assert all(steps[i]["repair_attribution_uncertain"] for i in (1, 2, 3, 4))
 
 
 def main() -> int:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,6 +11,14 @@ import pytest
 
 from tycho.serving import public_backends as backends
 from tycho.serving import llm_client
+
+
+@pytest.fixture(autouse=True)
+def _clean_environment(monkeypatch) -> None:
+    """Every test starts without settings from the caller's shell."""
+    for name in list(os.environ):
+        if name.startswith(("TYCHO_", "LLM_", "ANTHROPIC_", "OPENAI_")):
+            monkeypatch.delenv(name)
 
 
 def _cfg(**overrides):
@@ -176,6 +185,156 @@ def test_openai_responses_omits_disabled_reasoning_effort() -> None:
     assert body["max_output_tokens"] == 16000
 
 
+def test_openai_chat_forwards_literal_reasoning_effort(monkeypatch) -> None:
+    captured = {}
+
+    def fake_post(url, body, headers, timeout, retry):
+        captured.update(url=url, body=body, headers=headers, timeout=timeout)
+        return {
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+        }
+
+    monkeypatch.setattr(backends, "_post_json", fake_post)
+
+    backends.openai_chat_tools(
+        [{"role": "user", "content": "ping"}],
+        TOOLS,
+        _cfg(),
+        "system",
+        128,
+        30,
+        "low",
+        lambda fn: fn(),
+    )
+
+    assert captured["body"]["chat_template_kwargs"] == {
+        "enable_thinking": True,
+        "preserve_thinking": True,
+        "reasoning_effort": "low",
+    }
+
+
+def test_openai_chat_preserves_reasoning_content_across_tool_turns(monkeypatch) -> None:
+    captured = {}
+
+    def fake_post(url, body, headers, timeout, retry):
+        captured.update(body=body)
+        return {
+            "choices": [{
+                "message": {
+                    "content": None,
+                    "reasoning_content": "new private reasoning",
+                    "tool_calls": [{
+                        "id": "call-2",
+                        "function": {
+                            "name": "take_action",
+                            "arguments": '{"action":"ACTION2"}',
+                        },
+                    }],
+                },
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {},
+        }
+
+    monkeypatch.setattr(backends, "_post_json", fake_post)
+    reply = backends.openai_chat_tools(
+        [
+            {"role": "user", "content": "frame"},
+            {
+                "role": "assistant",
+                "content": "",
+                "raw_reasoning": "prior private reasoning",
+                "tool_calls": [{
+                    "id": "call-1",
+                    "name": "take_action",
+                    "input": {"action": "ACTION1"},
+                }],
+            },
+            {
+                "role": "tool",
+                "results": [{
+                    "id": "call-1",
+                    "name": "take_action",
+                    "output": "changed",
+                }],
+            },
+        ],
+        TOOLS,
+        _cfg(),
+        "system",
+        128,
+        30,
+        "xhigh",
+        lambda fn: fn(),
+    )
+
+    assistant = captured["body"]["messages"][2]
+    assert assistant["reasoning_content"] == "prior private reasoning"
+    assert assistant["reasoning"] == "prior private reasoning"
+    assert reply["reasoning"] == "new private reasoning"
+    assert reply["raw_reasoning"] == "new private reasoning"
+
+
+def test_openai_chat_explicitly_disables_thinking(monkeypatch) -> None:
+    captured = {}
+
+    def fake_post(url, body, headers, timeout, retry):
+        captured.update(body=body)
+        return {
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {},
+        }
+
+    monkeypatch.setattr(backends, "_post_json", fake_post)
+
+    backends.openai_chat_tools(
+        [{"role": "user", "content": "ping"}],
+        [],
+        _cfg(),
+        "",
+        128,
+        30,
+        "",
+        lambda fn: fn(),
+    )
+
+    assert captured["body"]["chat_template_kwargs"] == {
+        "enable_thinking": False,
+    }
+
+
+def test_openai_chat_forces_named_tool_choice(monkeypatch) -> None:
+    captured = {}
+
+    def fake_post(url, body, headers, timeout, retry):
+        captured.update(body=body)
+        return {
+            "choices": [{"message": {"tool_calls": []}, "finish_reason": "stop"}],
+            "usage": {},
+        }
+
+    monkeypatch.setattr(backends, "_post_json", fake_post)
+
+    backends.openai_chat_tools(
+        [{"role": "user", "content": "commit"}],
+        TOOLS,
+        _cfg(),
+        "",
+        128,
+        30,
+        "low",
+        lambda fn: fn(),
+        tool_choice="take_action",
+    )
+
+    assert captured["body"]["tool_choice"] == {
+        "type": "function",
+        "function": {"name": "take_action"},
+    }
+
+
 def test_post_json_round_trip_over_local_http() -> None:
     captured = {}
 
@@ -280,7 +439,6 @@ def test_native_transport_retryable_http_statuses(status: int, expected: bool) -
 def test_native_provider_config_from_environment(
     monkeypatch, backend, key_name, expected_base
 ) -> None:
-    monkeypatch.setattr(llm_client, "_extension", lambda: None)
     for name in (
         "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY", "LLM_BASE_URL",
         "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL",
@@ -299,7 +457,6 @@ def test_native_provider_config_from_environment(
 
 
 def test_native_provider_config_rejects_missing_key(monkeypatch) -> None:
-    monkeypatch.setattr(llm_client, "_extension", lambda: None)
     monkeypatch.setenv("LLM_BACKEND", "openai_responses")
     monkeypatch.setenv("LLM_MODEL", "offline-model")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -309,13 +466,10 @@ def test_native_provider_config_rejects_missing_key(monkeypatch) -> None:
         llm_client.LLMConfig.from_env()
 
 
-def test_recording_uses_public_model_identity(monkeypatch) -> None:
-    monkeypatch.setattr(llm_client, "_extension", lambda: None)
+def test_recording_and_run_identity_use_the_configured_model() -> None:
     cfg = llm_client.LLMConfig(
-        model="deployment-model",
+        model="test-model",
         backend="openai_responses",
-        api_protocol="openai_responses",
-        public_model="published-model",
     )
     llm_client.start_recording()
     try:
@@ -333,8 +487,8 @@ def test_recording_uses_public_model_identity(monkeypatch) -> None:
     finally:
         llm_client.stop_recording()
 
-    assert record[0]["model"] == "published-model"
-    assert llm_client.public_identity(cfg) == {
-        "api_protocol": "openai_responses",
-        "model": "published-model",
+    assert record[0]["model"] == "test-model"
+    assert llm_client.run_identity(cfg) == {
+        "backend": "openai_responses",
+        "model": "test-model",
     }

@@ -208,6 +208,125 @@ def _features(frames: Sequence[np.ndarray]) -> dict[str, float | int | str]:
     }
 
 
+def _changed_bbox(mask: np.ndarray) -> list[int] | None:
+    """Inclusive [row_min, col_min, row_max, col_max] for a boolean mask."""
+
+    if not bool(mask.any()):
+        return None
+    rows, cols = np.nonzero(mask)
+    return [
+        int(rows.min()),
+        int(cols.min()),
+        int(rows.max()),
+        int(cols.max()),
+    ]
+
+
+def _value_change_counts(
+    before: np.ndarray,
+    after: np.ndarray,
+    *,
+    limit: int = 8,
+) -> list[dict[str, int]]:
+    mask = before != after
+    if not bool(mask.any()):
+        return []
+    pairs = np.stack((before[mask], after[mask]), axis=1)
+    values, counts = np.unique(pairs, axis=0, return_counts=True)
+    ranked = sorted(
+        (
+            {
+                "from": int(pair[0]),
+                "to": int(pair[1]),
+                "cells": int(count),
+            }
+            for pair, count in zip(values, counts)
+        ),
+        key=lambda item: (-item["cells"], item["from"], item["to"]),
+    )
+    return ranked[: max(0, int(limit))]
+
+
+def numeric_animation_summary(frames_like: Iterable) -> dict:
+    """Small exact CPU summary of a returned frame sequence.
+
+    This is deliberately descriptive rather than semantic. It exposes the facts models most often
+    re-compute with verbose NumPy snippets: whether the animation returned to its starting grid,
+    per-frame deltas, the union bounding box, and the dominant value changes at the peak frame.
+    """
+
+    frames = as_grid_sequence(frames_like)
+    if not frames:
+        return {"frame_count": 0}
+    shape = frames[0].shape
+    if any(frame.shape != shape for frame in frames):
+        return {
+            "frame_count": len(frames),
+            "status": "shape_mismatch",
+            "shapes": [list(map(int, frame.shape)) for frame in frames],
+        }
+
+    first = frames[0]
+    union = np.zeros(shape, dtype=bool)
+    changed_vs_first: list[int] = []
+    consecutive_changed: list[int] = []
+    peak_index = 0
+    peak_cells = -1
+    for index, frame in enumerate(frames):
+        changed = frame != first
+        count = int(np.count_nonzero(changed))
+        changed_vs_first.append(count)
+        union |= changed
+        if count > peak_cells:
+            peak_cells = count
+            peak_index = index
+        if index:
+            consecutive_changed.append(
+                int(np.count_nonzero(frame != frames[index - 1]))
+            )
+
+    endpoint_mask = frames[-1] != first
+    peak = frames[peak_index]
+    return {
+        "frame_count": len(frames),
+        "returned_to_start": bool(np.array_equal(first, frames[-1])),
+        "endpoint_changed_cells": int(np.count_nonzero(endpoint_mask)),
+        "endpoint_bbox": _changed_bbox(endpoint_mask),
+        "transient_union_cells": int(np.count_nonzero(union)),
+        "transient_union_bbox": _changed_bbox(union),
+        "frame_changed_cells_vs_first": changed_vs_first,
+        "consecutive_changed_cells": consecutive_changed,
+        "peak_frame_index": int(peak_index),
+        "peak_changed_cells": int(max(0, peak_cells)),
+        "peak_value_changes": _value_change_counts(first, peak),
+    }
+
+
+def numeric_animation_summary_text(summary: dict) -> str:
+    """Compact prompt-facing rendering of :func:`numeric_animation_summary`."""
+
+    if not summary or int(summary.get("frame_count", 0) or 0) <= 0:
+        return "no numeric frames"
+    if summary.get("status") == "shape_mismatch":
+        return f"frame shapes differ: {summary.get('shapes', [])}"
+    bbox = summary.get("transient_union_bbox")
+    bbox_text = "none" if bbox is None else (
+        f"rows {bbox[0]}-{bbox[2]}, cols {bbox[1]}-{bbox[3]}"
+    )
+    pairs = summary.get("peak_value_changes") or []
+    pair_text = ", ".join(
+        f"{item['from']}→{item['to']} ({item['cells']} cells)"
+        for item in pairs
+    ) or "none"
+    returned = "yes" if summary.get("returned_to_start") else "no"
+    return (
+        f"returned to start: {returned}; changed cells vs first by frame: "
+        f"{summary.get('frame_changed_cells_vs_first', [])}; transient union: "
+        f"{summary.get('transient_union_cells', 0)} cells ({bbox_text}); peak frame "
+        f"{summary.get('peak_frame_index', 0)} value changes: {pair_text}"
+    )
+
+
 def _count_bucket(n: int) -> str:
     if n <= 5:
         return "3-5"

@@ -16,6 +16,49 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 
+SPEND_FILENAME = "spend.json"
+SPEND_SCHEMA = 1
+USAGE_BUCKETS = ("tokens_in", "tokens_out", "cache_read", "cache_write")
+
+
+def _empty_spend_bucket() -> dict:
+    return {"calls": 0, "cost_usd": 0.0, "usage": {key: 0 for key in USAGE_BUCKETS}}
+
+
+def _add_spend(bucket: dict, *, usage: Optional[dict], cost_usd: Optional[float], calls: int = 1) -> None:
+    bucket["calls"] = int(bucket.get("calls") or 0) + int(calls)
+    bucket["cost_usd"] = float(bucket.get("cost_usd") or 0.0) + float(cost_usd or 0.0)
+    totals = bucket.setdefault("usage", {key: 0 for key in USAGE_BUCKETS})
+    for key in USAGE_BUCKETS:
+        totals[key] = int(totals.get(key) or 0) + int((usage or {}).get(key) or 0)
+
+
+def spend_from_events(events) -> dict:
+    """Sum every ``llm_finished`` event: the spend actually incurred, discarded work included."""
+    total = _empty_spend_bucket()
+    by_call_type: dict[str, dict] = {}
+    failed = 0
+    for event in events:
+        kind = event.get("type")
+        if kind == "llm_failed":
+            failed += 1
+        if kind != "llm_finished":
+            continue
+        usage = event.get("usage") if isinstance(event.get("usage"), dict) else None
+        cost = event.get("cost_usd")
+        _add_spend(total, usage=usage, cost_usd=cost)
+        _add_spend(
+            by_call_type.setdefault(str(event.get("call_type") or "llm"), _empty_spend_bucket()),
+            usage=usage,
+            cost_usd=cost,
+        )
+    return {**total, "by_call_type": by_call_type, "failed_calls": failed}
+
+
+def _empty_overhead() -> dict:
+    return {**_empty_spend_bucket(), "resumes": 0, "history": []}
+
+
 class WorkerLeaseError(RuntimeError):
     """Another live process already owns this game's worker lease."""
 
@@ -115,10 +158,21 @@ class GameStatusStore:
     ) -> dict:
         event = {"ts": utc_now(), "time": time.time(), "type": event_type, **fields}
         with self._locked():
+            # Bring the sidecar up to date BEFORE appending: if it is missing or stale it is rebuilt
+            # from the log, which must not yet contain this event or the event would count twice.
+            spend = (
+                self._spend_unlocked()
+                if event_type in ("llm_finished", "llm_failed") else None
+            )
             with self.events_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(event, sort_keys=True) + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
+            if spend is not None:
+                try:
+                    self._note_spend_event_unlocked(spend, event)
+                except Exception:  # noqa: BLE001 - the event log stays authoritative
+                    pass
             if status_fields or status_increments:
                 status = self._read_unlocked()
                 status.update(status_fields or {})
@@ -127,6 +181,126 @@ class GameStatusStore:
                 status["updated_at"] = event["ts"]
                 _atomic_json(self.status_path, status)
         return event
+
+    # ---- cumulative spend sidecar -------------------------------------------------------------
+    # ``spend.json`` sits next to the event log and is updated on every finished model call, so it
+    # does not depend on action checkpoints. ``all_calls`` is everything that was actually spent.
+    # ``interruption_overhead`` is the part of it that an interruption discarded: calls made after
+    # the last committed checkpoint, whose decision was re-issued after the resume. The overhead is
+    # recorded but is not part of the retained-trajectory meter, the caps, or the reported cost.
+    @property
+    def spend_path(self) -> Path:
+        return self.dir / SPEND_FILENAME
+
+    def _spend_unlocked(self, *, rebuild: bool = False) -> dict:
+        """Return the sidecar; ``all_calls`` is re-derived from the event log when the sidecar is
+        missing or unreadable, or when ``rebuild`` asks for the authoritative totals (a worker
+        killed between the log append and the sidecar write leaves the sidecar one call short)."""
+        try:
+            spend = json.loads(self.spend_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            spend = None
+        valid = isinstance(spend, dict) and spend.get("schema") == SPEND_SCHEMA
+        if rebuild or not valid:
+            overhead = spend.get("interruption_overhead") if valid else None
+            spend = {
+                "schema": SPEND_SCHEMA,
+                "all_calls": spend_from_events(self.events()),
+                "interruption_overhead": overhead if isinstance(overhead, dict) else _empty_overhead(),
+            }
+        return spend
+
+    def _write_spend_unlocked(self, spend: dict) -> None:
+        spend["updated_at"] = utc_now()
+        _atomic_json(self.spend_path, spend)
+
+    def _note_spend_event_unlocked(self, spend: dict, event: dict) -> None:
+        total = spend["all_calls"]
+        if event.get("type") == "llm_failed":
+            total["failed_calls"] = int(total.get("failed_calls") or 0) + 1
+        else:
+            usage = event.get("usage") if isinstance(event.get("usage"), dict) else None
+            _add_spend(total, usage=usage, cost_usd=event.get("cost_usd"))
+            _add_spend(
+                total.setdefault("by_call_type", {}).setdefault(
+                    str(event.get("call_type") or "llm"), _empty_spend_bucket()
+                ),
+                usage=usage,
+                cost_usd=event.get("cost_usd"),
+            )
+        self._write_spend_unlocked(spend)
+
+    def spend(self, *, rebuild: bool = True) -> dict:
+        """Cumulative spend for this game: all finished calls plus the interruption overhead."""
+        with self._locked():
+            return self._spend_unlocked(rebuild=rebuild)
+
+    def record_interruption_overhead(
+        self,
+        *,
+        retained_calls: int,
+        retained_usage: dict,
+        retained_cost_usd: Optional[float],
+        action_count: int,
+        price: Optional[tuple] = None,
+    ) -> dict:
+        """Record, at a resume, the spend that the interruption discarded.
+
+        ``retained_*`` is the meter restored from the committed checkpoint. Everything the event
+        log holds beyond it was spent on decisions that never committed an action and are about to
+        be re-issued. The overhead is recomputed as ``all finished calls - retained`` at each
+        resume, so it accumulates across resumes and a re-issued decision is never counted twice:
+        its new calls enter both the log and the restored meter and cancel in the difference.
+        """
+        with self._locked():
+            spend = self._spend_unlocked(rebuild=True)
+            total = spend["all_calls"]
+            previous = spend.get("interruption_overhead") or _empty_overhead()
+            usage = {
+                key: max(
+                    0,
+                    int((total.get("usage") or {}).get(key) or 0)
+                    - int((retained_usage or {}).get(key) or 0),
+                )
+                for key in USAGE_BUCKETS
+            }
+            cost = None
+            if price is not None:
+                cost = sum(usage[key] / 1_000_000 * rate for key, rate in zip(USAGE_BUCKETS, price))
+            elif retained_cost_usd is not None:
+                cost = max(0.0, float(total.get("cost_usd") or 0.0) - float(retained_cost_usd))
+            calls = max(0, int(total.get("calls") or 0) - int(retained_calls or 0))
+            # A log that starts later than the game (status directory recreated) can only
+            # under-report; never let a later resume shrink what an earlier one established.
+            if calls < int(previous.get("calls") or 0):
+                calls = int(previous.get("calls") or 0)
+                usage = {key: int((previous.get("usage") or {}).get(key) or 0) for key in USAGE_BUCKETS}
+                cost = float(previous.get("cost_usd") or 0.0)
+            history = list(previous.get("history") or [])
+            history.append({
+                "at": utc_now(),
+                "action_count": int(action_count),
+                "cumulative_calls": calls,
+                "cumulative_cost_usd": None if cost is None else round(cost, 9),
+            })
+            overhead = {
+                "calls": calls,
+                "cost_usd": None if cost is None else round(cost, 9),
+                "usage": usage,
+                "resumes": int(previous.get("resumes") or 0) + 1,
+                "history": history[-200:],
+            }
+            spend["interruption_overhead"] = overhead
+            self._write_spend_unlocked(spend)
+            status = self._read_unlocked()
+            status["interruption_overhead_usd"] = overhead["cost_usd"]
+            status["interruption_overhead_calls"] = calls
+            if retained_cost_usd is not None:
+                # The live counter was incremented by the discarded calls as well.
+                status["inference_cost_usd"] = float(retained_cost_usd)
+            status["updated_at"] = utc_now()
+            _atomic_json(self.status_path, status)
+            return overhead
 
     def claim(self, *, game: str, attempt: int, resume: bool) -> dict:
         host = _node_token()
@@ -276,6 +450,50 @@ class GameStatusStore:
                 "state": "running",
                 "last_llm_completed_at": now,
                 "last_llm_error": str(error)[:1000],
+            },
+        )
+
+    def note_decision(
+        self,
+        *,
+        decision_index: int,
+        level: int,
+        turn_in_level: int,
+        tool_counts: dict[str, int],
+        tool_duration_ms: dict[str, float],
+        trace_flags: dict[str, int],
+        commit_id: str = "",
+        commit_length: int = 1,
+        commit_guard: str = "",
+        defaulted: bool = False,
+        token_delta: Optional[dict] = None,
+    ) -> None:
+        """Persist a compact fresh-decision summary without copying prompt history."""
+        now = utc_now()
+        self.event(
+            "decision_finished",
+            decision_index=int(decision_index),
+            level=int(level),
+            turn_in_level=int(turn_in_level),
+            tool_counts={str(k): int(v) for k, v in sorted(tool_counts.items())},
+            tool_duration_ms={
+                str(k): round(float(v), 3) for k, v in sorted(tool_duration_ms.items())
+            },
+            trace_flags={str(k): int(v) for k, v in sorted(trace_flags.items())},
+            commit_id=str(commit_id),
+            commit_length=max(1, int(commit_length)),
+            commit_guard=str(commit_guard),
+            defaulted=bool(defaulted),
+            token_delta=dict(token_delta or {}),
+            status_fields={
+                "state": "running",
+                "last_decision_at": now,
+                "last_decision_index": int(decision_index),
+                "last_decision_tools": {
+                    str(k): int(v) for k, v in sorted(tool_counts.items())
+                },
+                "last_commit_length": max(1, int(commit_length)),
+                "last_commit_guard": str(commit_guard),
             },
         )
 

@@ -35,6 +35,7 @@ def test_no_world_model_run_python_description_keeps_observation_helpers_without
     assert "grid" in desc
     assert "wmlib.frames()" in desc
     assert "dict {(level, turn): grid}" in desc
+    assert "wmlib.transition_index(last=N)" in desc
     assert "{level, turn, prev, next, action, row, col}" in desc
     assert "wmlib.death_events()" in desc
     assert "not np.loadtxt-compatible" in desc

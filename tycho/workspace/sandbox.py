@@ -1,4 +1,9 @@
-"""Container-backed execution for Python authored inside a Tycho workspace."""
+"""Container-backed execution for Python authored inside a Tycho workspace.
+
+``TYCHO_SANDBOX_RUNTIME`` selects the runtime: ``auto`` (Docker, then Bubblewrap), ``docker``,
+``bubblewrap``, ``host`` (no isolation; trusted local development only), or the name of another
+Docker-compatible command-line client on ``PATH`` such as ``podman`` or ``finch``.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,7 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +23,11 @@ import uuid
 
 
 DEFAULT_IMAGE = "tycho-python-sandbox:0.2"
-RUNTIMES = ("docker", "finch")
+# Runtimes tried by `auto`, in this order. Any other value of TYCHO_SANDBOX_RUNTIME is taken as
+# the name of a Docker-compatible command-line client.
+RUNTIMES = ("docker", "bubblewrap")
+_NON_CLI_RUNTIMES = ("bubblewrap", "host")
+_CLI_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 MAX_STDOUT_CHARS = 16 * 1024 * 1024
 MAX_STDERR_CHARS = 1024 * 1024
 
@@ -34,8 +44,34 @@ class SandboxResult:
     timed_out: bool = False
 
 
-@lru_cache(maxsize=len(RUNTIMES))
+@lru_cache(maxsize=8)
 def _runtime_usable(name: str, *, timeout: float = 8.0) -> bool:
+    if name == "bubblewrap":
+        executable = shutil.which("bwrap")
+        if executable is None:
+            return False
+        try:
+            result = subprocess.run(
+                [
+                    executable,
+                    "--unshare-user",
+                    "--unshare-net",
+                    "--unshare-pid",
+                    "--die-with-parent",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--",
+                    "true",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
     executable = shutil.which(name)
     if executable is None:
         return False
@@ -56,22 +92,23 @@ def resolve_runtime(requested: str | None = None) -> str:
     value = (requested or os.environ.get("TYCHO_SANDBOX_RUNTIME", "auto")).strip().lower()
     if value == "host":
         return value
-    if value in RUNTIMES:
+    if value != "auto":
+        if not _CLI_NAME.fullmatch(value):
+            raise SandboxError(
+                f"unknown TYCHO_SANDBOX_RUNTIME={value!r}; expected auto, docker, bubblewrap, "
+                "host, or the name of a Docker-compatible command-line client"
+            )
         if not _runtime_usable(value):
             raise SandboxError(
                 f"TYCHO_SANDBOX_RUNTIME={value!r}, but `{value} info` did not succeed"
             )
         return value
-    if value != "auto":
-        raise SandboxError(
-            f"unknown TYCHO_SANDBOX_RUNTIME={value!r}; expected auto, docker, finch, or host"
-        )
-    candidates = ("finch", "docker") if sys.platform == "darwin" else RUNTIMES
-    for candidate in candidates:
+    for candidate in RUNTIMES:
         if _runtime_usable(candidate):
             return candidate
     raise SandboxError(
-        "no usable container runtime found; install Docker or Finch, or explicitly set "
+        "no usable sandbox runtime found; install Docker (or a compatible command-line client "
+        "and name it in TYCHO_SANDBOX_RUNTIME) or Bubblewrap, or explicitly set "
         "TYCHO_SANDBOX_RUNTIME=host for trusted local development"
     )
 
@@ -125,6 +162,84 @@ class PythonSandbox:
         script_path = self._script(ws, script)
         if self.runtime == "host":
             return [sys.executable, "-B", str(script_path), *args]
+        if self.runtime == "bubblewrap":
+            relative_script = script_path.relative_to(ws).as_posix()
+            runtime_prefix = Path(sys.prefix).resolve()
+            interpreter = sys.executable
+            runtime_mount: list[str] = []
+            if not runtime_prefix.is_relative_to("/usr"):
+                runtime_mount = ["--ro-bind", str(runtime_prefix), "/runtime"]
+                interpreter = f"/runtime/bin/{Path(sys.executable).name}"
+            return [
+                "bwrap",
+                "--unshare-user",
+                "--unshare-net",
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--die-with-parent",
+                "--new-session",
+                "--clearenv",
+                "--cap-drop",
+                "ALL",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--ro-bind",
+                "/usr/local",
+                "/usr/local",
+                "--ro-bind",
+                "/lib",
+                "/lib",
+                "--ro-bind-try",
+                "/lib64",
+                "/lib64",
+                "--ro-bind",
+                "/etc",
+                "/etc",
+                "--dir",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                *runtime_mount,
+                "--dir",
+                "/workspace",
+                "--bind",
+                str(ws),
+                "/workspace",
+                "--remount-ro",
+                "/",
+                "--chdir",
+                "/workspace",
+                "--setenv",
+                "PATH",
+                "/runtime/bin:/usr/local/bin:/usr/bin:/bin",
+                "--setenv",
+                "HOME",
+                "/tmp",
+                "--setenv",
+                "PYTHONDONTWRITEBYTECODE",
+                "1",
+                "--setenv",
+                "PYTHONNOUSERSITE",
+                "1",
+                "--setenv",
+                "OMP_NUM_THREADS",
+                "1",
+                "--setenv",
+                "OPENBLAS_NUM_THREADS",
+                "1",
+                "--setenv",
+                "MKL_NUM_THREADS",
+                "1",
+                "--",
+                interpreter,
+                "-B",
+                f"/workspace/{relative_script}",
+                *args,
+            ]
         relative_script = script_path.relative_to(ws).as_posix()
         mount = f"type=bind,src={ws},dst=/workspace"
         command = [
@@ -243,7 +358,7 @@ class PythonSandbox:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            if self.runtime != "host":
+            if self.runtime not in _NON_CLI_RUNTIMES:
                 try:
                     cleanup = subprocess.run(
                         [self.runtime, "rm", "-f", container_name],
@@ -318,7 +433,7 @@ class PythonSandbox:
                 )
             else:
                 source = (
-                    "import json, os, socket, numpy\n"
+                    "import ctypes, json, os, socket, numpy\n"
                     "from PIL import Image\n"
                     f"_outside = {str(outside)!r}\n"
                     "try:\n"
@@ -331,13 +446,21 @@ class PythonSandbox:
                     "except OSError:\n"
                     "    network = False\n"
                     "open('workspace-write.txt', 'w').write('ok')\n"
-                    "_status = {}\n"
-                    "try:\n"
-                    "    for line in open('/proc/self/status'):\n"
-                    "        if ':' in line:\n"
-                    "            key, value = line.split(':', 1); _status[key] = value.strip()\n"
-                    "except OSError:\n"
-                    "    pass\n"
+                    "class _CapHeader(ctypes.Structure):\n"
+                    "    _fields_ = [('version', ctypes.c_uint32), ('pid', ctypes.c_int)]\n"
+                    "class _CapData(ctypes.Structure):\n"
+                    "    _fields_ = [('effective', ctypes.c_uint32), "
+                    "('permitted', ctypes.c_uint32), ('inheritable', ctypes.c_uint32)]\n"
+                    "_libc = ctypes.CDLL(None, use_errno=True)\n"
+                    "_header = _CapHeader(0x20080522, 0)\n"
+                    "_data = (_CapData * 2)()\n"
+                    "if _libc.capget(ctypes.byref(_header), ctypes.byref(_data)) != 0:\n"
+                    "    raise OSError(ctypes.get_errno(), 'capget failed')\n"
+                    "cap_eff = f'{((_data[1].effective << 32) | _data[0].effective):016x}'\n"
+                    "_no_new_privs = _libc.prctl(39, 0, 0, 0, 0)\n"
+                    "if _no_new_privs < 0:\n"
+                    "    raise OSError(ctypes.get_errno(), 'prctl failed')\n"
+                    "no_new_privs = str(_no_new_privs)\n"
                     "payload = {\n"
                     "    'python': True,\n"
                     "    'numpy': numpy.__version__,\n"
@@ -348,8 +471,8 @@ class PythonSandbox:
                     "    'cwd': os.getcwd(),\n"
                     "    'home': os.environ.get('HOME'),\n"
                     "    'root_read_only': bool(os.statvfs('/').f_flag & os.ST_RDONLY),\n"
-                    "    'cap_eff': _status.get('CapEff'),\n"
-                    "    'no_new_privs': _status.get('NoNewPrivs'),\n"
+                    "    'cap_eff': cap_eff,\n"
+                    "    'no_new_privs': no_new_privs,\n"
                     "}\n"
                     "print(json.dumps(payload))\n"
                 )
@@ -414,7 +537,12 @@ def _doctor(runtime: str | None, image: str | None) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runtime", choices=("auto", *RUNTIMES, "host"), default=None)
+    parser.add_argument(
+        "--runtime",
+        default=None,
+        help="auto | docker | bubblewrap | host | name of another Docker-compatible command-line "
+             "client such as podman or finch",
+    )
     parser.add_argument("--image", default=None)
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("doctor")

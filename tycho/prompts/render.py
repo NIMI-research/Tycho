@@ -3,9 +3,9 @@
 WHY JINJA (replacing load_prompt + str.replace + the scattered _perception_sys/_wm_variant swaps in
 agent.py): the prompt CONDITIONALS — which world-model paragraph the actor carries (single/orch/
 trigger), whether the image is described as lossless (per-model vision encoder), whether the grid text
-is inlined, whether the dev-only meta-reflection is appended, and the whole per-turn frame message —
-used to live as Python `.replace()`/`if` logic in agent.py, INVISIBLE to anyone editing the .md. Now
-they are `{% if %}` blocks IN the template, where you edit them. One template per agent surface.
+is inlined, and the whole per-turn frame message — used to live as Python `.replace()`/`if` logic in
+agent.py, INVISIBLE to anyone editing the .md. Now they are `{% if %}` blocks IN the template, where
+you edit them. One template per agent surface.
 
 StrictUndefined: an undefined variable raises at render (parity with the old load_prompt, which raised
 on a leftover {KEY}) — a typo'd/renamed context var fails LOUD, never ships a blank.
@@ -23,7 +23,7 @@ _DIR = Path(__file__).resolve().parent
 
 _ENV = Environment(
     # search the prompts dir AND partials/ so a template can {% include "wm_single.j2" %} the
-    # mode-specific world-model paragraph / meta-reflection fragment by bare name.
+    # mode-specific world-model paragraph by bare name.
     loader=FileSystemLoader([str(_DIR), str(_DIR / "partials")]),
     undefined=StrictUndefined,        # undefined var -> error (fail-loud, like the old load_prompt)
     trim_blocks=True,                 # a block tag's trailing newline is removed

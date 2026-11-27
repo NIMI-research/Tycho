@@ -15,6 +15,14 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from arcengine import GameAction
+import pytest
+
+from tycho.workspace.sandbox import SandboxError, resolve_runtime
+
+try:
+    resolve_runtime(None)
+except SandboxError as _exc:  # no container runtime on this machine
+    pytest.skip(f"no usable sandbox runtime: {_exc}", allow_module_level=True)
 
 
 def _set_env(mode: str, *, vision: bool = True, image_cap: int = 8) -> dict:
@@ -24,7 +32,7 @@ def _set_env(mode: str, *, vision: bool = True, image_cap: int = 8) -> dict:
         "LLM_BACKEND": "openai",
         "LLM_BASE_URL": "http://127.0.0.1:9",
         "LLM_API_KEY": "dummy",
-        "MPLCONFIGDIR": "/private/tmp",
+        "MPLCONFIGDIR": "/tmp",
         "TYCHO_MODE": mode,
         "TYCHO_VISION": "1" if vision else "0",
         "TYCHO_RENDER_SCALE": "1",
@@ -172,17 +180,21 @@ def _run_actor_sequence(
             snap3 = agent.chat_snapshots[-1]
 
             ws = Path(agent.ws.dir)
-            terminal_png = (ws / "level_0" / "terminal.png").read_bytes()
-            game_over_prev_png = (ws / "level_1" / f"death_{death_turn:03d}_prev.png").read_bytes()
-            game_over_next_png = (ws / "level_1" / f"death_{death_turn:03d}_next.png").read_bytes()
+            # PNGs are written only when vision is on.
+            def _png(path):
+                return path.read_bytes() if vision else b""
+            terminal_png = _png(ws / "level_0" / "terminal.png")
+            game_over_prev_png = _png(ws / "level_1" / f"death_{death_turn:03d}_prev.png")
+            game_over_next_png = _png(ws / "level_1" / f"death_{death_turn:03d}_next.png")
             checks = {
                 "actions_returned": all(
                     a.action.name == "ACTION1" for a in (first, second, third, fourth)
                 ),
-                "turn0_png_exists": bool(img0),
-                "turn1_png_exists": bool(img1),
-                "new_level_png_exists": bool(img2),
-                "reset_png_exists": bool(img3),
+                # Frame PNGs exist exactly when vision is on.
+                "turn0_png_exists": bool(img0) == vision,
+                "turn1_png_exists": bool(img1) == vision,
+                "new_level_png_exists": bool(img2) == vision,
+                "reset_png_exists": bool(img3) == vision,
             }
             if vision:
                 checks.update({
@@ -306,8 +318,7 @@ def _check_builder_divergence_images() -> dict[str, bool]:
         _restore_env(old_env)
 
 
-def main() -> int:
-    ok = True
+def _check_groups():
     groups = []
     for mode in ("single", "orchestrator", "trigger"):
         label = "subagent_orchestrator" if mode == "orchestrator" else mode
@@ -317,8 +328,25 @@ def main() -> int:
     groups.append(("single_game_over_image_cap_four", _run_actor_sequence(
         "single", vision=True, image_cap=4, pre_death_turns=3)))
     groups.append(("builder_divergence_images", _check_builder_divergence_images()))
+    return groups
 
-    for group, checks in groups:
+
+def test_perception_image_delivery() -> None:
+    """pytest entry point. Without this the module was collected but never executed -- which is why
+    its `new_level_uses_next_playable_image` / `new_level_does_not_send_terminal_image` checks, the
+    two that guard what the actor is shown across a level boundary, went unrun."""
+    failed = [
+        f"{group}.{name}"
+        for group, checks in _check_groups()
+        for name, passed in checks.items()
+        if not passed
+    ]
+    assert not failed, f"failed checks: {failed}"
+
+
+def main() -> int:
+    ok = True
+    for group, checks in _check_groups():
         print(f"=== {group} ===")
         for name, passed in checks.items():
             print(f"  {name}: {passed}")

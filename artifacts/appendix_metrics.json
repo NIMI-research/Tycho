@@ -205,7 +205,8 @@
       }
     },
     "length_stops": 0,
-    "model_calls": 26505,
+    "logged_model_calls": 26505,
+    "model_calls": 29058,
     "model_diagnostics": {
       "accepted_exact_rate": 0.9949121184088807,
       "death_terminal_n": 10,
@@ -216,7 +217,6 @@
       "nonterminal_death_false_rate": 0.0,
       "nonterminal_level_false_rate": 0.0,
       "outcome_evaluable_games": 25,
-      "outcome_verified_games": 22,
       "prediction_coverage": 0.9999808406447541,
       "strict_exact_rate": 0.9875115633672525,
       "transitions": 6486,
@@ -449,7 +449,8 @@
       }
     },
     "length_stops": 0,
-    "model_calls": 22856,
+    "logged_model_calls": 22856,
+    "model_calls": 24482,
     "model_diagnostics": {
       "accepted_exact_rate": null,
       "death_terminal_n": 0,
@@ -460,7 +461,6 @@
       "nonterminal_death_false_rate": null,
       "nonterminal_level_false_rate": null,
       "outcome_evaluable_games": 0,
-      "outcome_verified_games": 0,
       "prediction_coverage": null,
       "strict_exact_rate": null,
       "transitions": 0,
@@ -695,7 +695,8 @@
       }
     },
     "length_stops": 0,
-    "model_calls": 15103,
+    "logged_model_calls": 15103,
+    "model_calls": 18719,
     "model_diagnostics": {
       "accepted_exact_rate": 0.7026496565260059,
       "death_terminal_n": 6,
@@ -706,7 +707,6 @@
       "nonterminal_death_false_rate": 0.0,
       "nonterminal_level_false_rate": 0.033560234288428054,
       "outcome_evaluable_games": 25,
-      "outcome_verified_games": 8,
       "prediction_coverage": 0.9954593197988224,
       "strict_exact_rate": 0.6323192672554793,
       "transitions": 6114,
@@ -939,7 +939,8 @@
       }
     },
     "length_stops": 0,
-    "model_calls": 24054,
+    "logged_model_calls": 24054,
+    "model_calls": 26870,
     "model_diagnostics": {
       "accepted_exact_rate": 0.4556489262371615,
       "death_terminal_n": 6,
@@ -950,7 +951,6 @@
       "nonterminal_death_false_rate": 0.0,
       "nonterminal_level_false_rate": 0.0034407823252444766,
       "outcome_evaluable_games": 22,
-      "outcome_verified_games": 4,
       "prediction_coverage": 0.9777398459383754,
       "strict_exact_rate": 0.4410830999066293,
       "transitions": 5355,
@@ -1186,7 +1186,8 @@
       }
     },
     "length_stops": 0,
-    "model_calls": 25640,
+    "logged_model_calls": 25640,
+    "model_calls": 26723,
     "model_diagnostics": {
       "accepted_exact_rate": 0.22239467849223946,
       "death_terminal_n": 12,
@@ -1197,7 +1198,6 @@
       "nonterminal_death_false_rate": 0.005577005577005577,
       "nonterminal_level_false_rate": 0.0019305019305019305,
       "outcome_evaluable_games": 21,
-      "outcome_verified_games": 0,
       "prediction_coverage": 0.9945589661862527,
       "strict_exact_rate": 0.06917960088691796,
       "transitions": 4510,
@@ -1432,7 +1432,8 @@
       }
     },
     "length_stops": 0,
-    "model_calls": 44391,
+    "logged_model_calls": 44391,
+    "model_calls": 50321,
     "model_diagnostics": {
       "accepted_exact_rate": 0.9996723996723996,
       "death_terminal_n": 20,
@@ -1443,7 +1444,6 @@
       "nonterminal_death_false_rate": 0.0,
       "nonterminal_level_false_rate": 0.0,
       "outcome_evaluable_games": 24,
-      "outcome_verified_games": 20,
       "prediction_coverage": 0.9887680516098485,
       "strict_exact_rate": 0.9289107289107289,
       "transitions": 6105,

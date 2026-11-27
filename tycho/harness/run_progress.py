@@ -11,7 +11,7 @@ Usage:
   python -m tycho.harness.run_progress <run-dir> --watch  # refresh every 30s
 
 Example:
-  python -m tycho.harness.run_progress results/opus47_single_s0
+  python -m tycho.harness.run_progress results/<run>
 """
 from __future__ import annotations
 
@@ -98,17 +98,15 @@ def _deepest_level(ws_dir: str) -> tuple[int, int] | None:
 
 def _scan_log_errors(log_path: str) -> dict:
     """Count interesting error patterns in the run log. Cheap line-pass; empty if log missing."""
-    out = {"provider_400": 0, "http_400": 0, "http_429": 0, "http_5xx": 0, "timeouts": 0}
+    out = {"http_400": 0, "http_429": 0, "http_5xx": 0, "timeouts": 0}
     if not os.path.exists(log_path):
         return out
     try:
         with open(log_path, errors="replace") as f:
             for line in f:
-                if "Engine not found" in line:
-                    out["provider_400"] += 1
-                elif "HTTP Error 400" in line:
+                if "HTTP Error 400" in line:
                     out["http_400"] += 1
-                elif "HTTP Error 429" in line or "Throttling" in line:
+                elif "HTTP Error 429" in line:
                     out["http_429"] += 1
                 elif "HTTP Error 5" in line:
                     out["http_5xx"] += 1

@@ -100,7 +100,7 @@ all_dynamics_display_status = (
 )
 print(f"INITIAL RENDER over {v.get('n_initial_render', 0)} level start(s):")
 print(f"  accepted_level_start_accuracy {_f(v.get('initial_render_accuracy'))}"
-      "  <- render(init_state(observed_start, level)), with bounded variants/UNKNOWN semantics")
+      "  <- render(init_state(observed_start, level)), with per-cell UNKNOWN abstention")
 print(f"  strict_level_start_accuracy {_f(v.get('initial_render_strict_accuracy'))}"
       "  <- canonical render() exact full-grid match rate")
 if current_stats and not current_stats.get("initial_render_ok"):
@@ -126,20 +126,17 @@ else:
         print(f"  archived RESET evidence not replay-scored: {v.get('archived_attempts', 0)} attempt(s), "
               f"{v.get('archived_transitions', 0)} transition(s), "
               f"{v.get('archived_observed_changed', 0)} observed-changing")
-    if v.get("variant_used") or _uses_unknown(v):
-        print(f"  simulation_accuracy {_f(v['simulation_accuracy'])}  <- accepted transition match rate after bounded observation_variants and UNKNOWN masking")
+    if _uses_unknown(v):
+        print(f"  simulation_accuracy {_f(v['simulation_accuracy'])}  <- claimed-cell transition match rate after UNKNOWN masking")
         print(f"  strict_simulation_accuracy {_f(v.get('strict_simulation_accuracy'))}  <- canonical render() exact full-grid match rate")
     else:
         print(f"  simulation_accuracy {_f(v['simulation_accuracy'])}  <- exact full-grid match rate; drive to 1.00")
-    if v.get("variant_used"):
-        print(f"  observation_variants accepted {v.get('variant_used')} transition(s) "
-              f"(limit {v.get('variant_limit')})")
     if _uses_unknown(v):
         print(f"  prediction_coverage {_coverage_desc(v.get('prediction_coverage'), coverage_status)}")
         print(f"  known_cell_accuracy {_f(v.get('known_cell_accuracy'))}  <- per-cell accuracy over claimed cells")
         print(f"  unknown_used {v.get('unknown_used', 0)} transition(s); unknown_cell_rate {_f(v.get('unknown_cell_rate'))}")
     if v.get("cell_accuracy") is not None and ((v.get("simulation_accuracy") or 0) < 0.999
-                                               or v.get("variant_used") or _uses_unknown(v)):
+                                               or _uses_unknown(v)):
         print(f"  cell_accuracy {_f(v['cell_accuracy'])}  <- strict full-grid diagnostic; UNKNOWN counts as non-matching")
     pl = {k: lv["simulation_accuracy"] for k, lv in (v["per_level"] or {}).items()}
     if pl:
@@ -167,8 +164,6 @@ else:
             print(f"  ⚠ model raised (accuracy unreliable): {e}")
         if len(errs) > 3:
             print(f"    … +{len(errs)-3} more")
-    for e in (v.get("variant_errors") or [])[:3]:
-        print(f"  ⚠ observation_variants issue: {e}")
 
 g = wmlib.verify_outcome(world_model)
 outcome_status = "unobserved"
@@ -216,16 +211,12 @@ for e in (g.get("outcome_errors") or [])[:3]:
 # doesn't reproduce the real terminal — fix transition/render so the modeled win matches the engine's.
 terminal_coverage_status = _coverage_status(
     g, key="terminal_render_prediction_coverage", status_key="terminal_render_coverage_status")
-if g.get("terminal_render_variant_used") or g.get("terminal_render_unknown_used"):
+if g.get("terminal_render_unknown_used"):
     terminal_render_status = (
         "fail_vacuous" if terminal_coverage_status == "vacuous" else
-        ("pass_with_variant" if g.get("terminal_render_variant_used") else "pass_with_unknown")
+        "pass_with_unknown"
     )
-    bits = []
-    if g.get("terminal_render_variant_used"):
-        bits.append(f"observation_variants on {g.get('terminal_render_variant_used')} terminal(s)")
-    if g.get("terminal_render_unknown_used"):
-        bits.append(f"UNKNOWN cells on {g.get('terminal_render_unknown_used')} terminal(s)")
+    bits = [f"UNKNOWN cells on {g.get('terminal_render_unknown_used')} terminal(s)"]
     print(f"OUTCOME terminal render: accepted with {' and '.join(bits)}; "
           f"strict_exact={_f(g.get('terminal_render_strict_exact'))}, "
           f"coverage={_coverage_desc(g.get('terminal_render_prediction_coverage'), terminal_coverage_status)}, "
@@ -241,8 +232,6 @@ if g.get("terminal_render_exact") is not None and (
           "winning frame; reconcile transition()/render() at the winning action.")
 elif g.get("terminal_render_exact") is not None and terminal_render_status == "unobserved":
     terminal_render_status = "pass_partial" if terminal_coverage_status == "partial" else "pass"
-for e in (g.get("variant_errors") or [])[:3]:
-    print(f"OUTCOME terminal render: observation_variants issue: {e}")
 
 if current_dynamics_status in ("error", "fail", "fail_vacuous"):
     repair_focus = "dynamics"
@@ -274,7 +263,13 @@ try:
         print(f"GAME_OVER_EVIDENCE: {len(deaths)} fatal action(s) observed outside normal transitions.")
         for ev in deaths[-5:]:
             rc = "" if ev.get("row") is None else f" at ({ev.get('row')},{ev.get('col')})"
-            print(f"  L{ev.get('level')} turn {ev.get('turn')} {ev.get('action')}{rc} -> GAME_OVER")
+            # attempt_turn = the frame of that attempt the fatal action was committed from; older
+            # records only carry the cumulative per-level action count.
+            if ev.get("attempt_turn") is not None:
+                where = f"from the turn {ev.get('attempt_turn')} frame of its attempt"
+            else:
+                where = f"after {ev.get('turn')} action(s) on the level"
+            print(f"  L{ev.get('level')} {ev.get('action')}{rc} {where} -> GAME_OVER")
 except Exception as e:
     print(f"GAME_OVER_EVIDENCE: check skipped ({type(e).__name__}: {e})")
 

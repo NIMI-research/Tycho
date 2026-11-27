@@ -1,28 +1,20 @@
 """Single source of truth for Tycho's context-management + prompt-caching config.
 
-WHY THIS EXISTS (the bug class it kills): caching was governed by TWO independent, badly-named env
-vars that had to BOTH be set for frontier-model caching to actually work, and both defaulted to the
-NON-caching value:
-  - TYCHO_CONTEXT_MODE=legacy  (history STRUCTURE — 'legacy' mutates old turns each turn → cache-hostile)
-  - LLM_PROMPT_CACHE=off       (whether provider cache-control markers are sent at all)
-'legacy' was an overloaded catch-all: falling back to it silently changed history structure AND killed
-caching AND (via 'rolling') could select a deprecated path — several side effects behind one word. A run
-could "have caching on" in one sense and off in another, invisibly. The $6K no-cache H025 surprise was
-exactly this: the run defaulted to legacy/no-cache and nothing surfaced it.
+Three independent, self-describing switches govern context handling, with defaults that keep
+prompt caching effective:
 
-THE FIX:
-  1. ORTHOGONAL, self-describing switches — history structure, prompt caching, and image retention are
-     independent fields, no catch-all string that bundles them.
-  2. CACHE-FRIENDLY DEFAULTS — prompt_caching ON + history=tail_evict (the prefix-preserving design from
-     docs/context-caching-design.md), so caching is the default you'd have to deliberately turn OFF.
-  3. RESOLVED CONFIG IS LOGGED + STAMPED (startup log + manifest) — a silent revert becomes immediately
-     visible because the resolved values are printed and saved with every run.
-  4. BACK-COMPAT — old env names still work (mapped here), so the other agent's existing invocations and
-     the pinned eval clones don't break; the new names take precedence.
+  1. History structure (TYCHO_HISTORY), prompt caching (TYCHO_PROMPT_CACHING) and image retention
+     are separate fields; no single mode string bundles them.
+  2. The defaults are cache-friendly: prompt_caching on and history=tail_evict, which never
+     mutates the transcript prefix. Caching has to be turned off deliberately.
+  3. The resolved configuration is logged at startup and stamped into the run manifest, so a run
+     without caching is visible in its own record.
+  4. The older names TYCHO_CONTEXT_MODE and LLM_PROMPT_CACHE are still read; the new names take
+     precedence.
 
-vLLM (Qwen/Gemma) auto-caches by prefix and ignores the Anthropic markers, so prompt_caching=on is
-harmless there and tail_evict helps every backend (stable prefix → KV/prefix-cache reuse). The markers
-specifically help providers with explicit prompt-cache controls.
+An OpenAI-compatible server that caches by prefix ignores the explicit cache markers, so
+prompt_caching=on is harmless there, and tail_evict helps every backend (stable prefix → prefix
+cache reuse). The markers help providers with explicit prompt-cache controls.
 """
 
 from __future__ import annotations
@@ -33,7 +25,7 @@ from dataclasses import dataclass, asdict
 # ---- defaults (cache-friendly; the whole point) -------------------------------------------------
 DEFAULT_PROMPT_CACHING = True          # send cache-control markers where the provider supports them
 DEFAULT_HISTORY = "tail_evict"         # append-only, evict heavy payloads at the TAIL in batches
-DEFAULT_CACHE_ROLLING_EVERY = 1        # 1 = historical "write a rolling cache point every call"
+DEFAULT_CACHE_ROLLING_EVERY = 1        # 1 = advance the rolling cache breakpoint on every call
 
 # history structures (the renamed TYCHO_CONTEXT_MODE). Names describe what they DO:
 #   tail_evict — append-only transcript; evict old images/heavy text at the tail in batches. Prefix is
@@ -67,7 +59,7 @@ def prompt_caching_on() -> bool:
 
 
 def cache_rolling_every() -> int:
-    """How often the rolling conversation cache point advances.
+    """How often the rolling conversation cache breakpoint advances.
 
     1 preserves the historical behaviour: mark the latest stable prefix every call. Larger values
     bucket the rolling breakpoint by message index, which keeps the visible prompt identical but
@@ -109,12 +101,12 @@ class ContextConfig:
     history: str                 # tail_evict | truncate | collapse
     image_keep: int              # images retained before tail-eviction kicks in
     image_evict_mult: int        # batched-eviction threshold multiplier
-    image_cap: int               # HARD ceiling on images/request (<= server --limit-mm-per-prompt)
-    text_keep: int               # heavy text/tool blocks retained (0 = off; unsafe for long Qwen runs)
+    image_cap: int               # HARD ceiling on images/request (<= the endpoint's image limit)
+    text_keep: int               # heavy text/tool blocks retained (0 = off)
     evict_each_llm_call: bool     # also trim before each intra-turn LLM call
     grid_keep: int               # truncate-mode: latest N grids/images kept
-    reasoning_keep: int          # raw_reasoning turns kept (Opus context control)
-    cache_rolling_every: int      # rolling cache point advances once per N messages; 0 disables it
+    reasoning_keep: int          # replayable provider-reasoning turns kept
+    cache_rolling_every: int      # rolling cache breakpoint advances once per N messages; 0 disables it
     emergency_compaction: bool    # on ctx-limit failure, compact to a self-consistent short seed
     emergency_soft_tokens: int    # proactive compaction threshold; 0 = reactive-only
     emergency_keep_turns: int     # contiguous frame-turn suffix retained in emergency seed
@@ -139,7 +131,7 @@ class ContextConfig:
             w.append(f"image_keep={self.image_keep} > image_cap={self.image_cap}: the cap wins; "
                      f"the keep value above the cap has no effect.")
         if self.cache_rolling_every == 0:
-            w.append("cache_rolling_every=0 disables the rolling conversation cache point; tools/system "
+            w.append("cache_rolling_every=0 disables the rolling conversation cache breakpoint; tools/system "
                      "may still be cached, but long actor prefixes will not be.")
         elif self.cache_rolling_every > 1:
             w.append(f"cache_rolling_every={self.cache_rolling_every}: visible prompt is unchanged, "

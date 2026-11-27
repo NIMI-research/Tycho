@@ -12,7 +12,7 @@ ONE per-game JSON each for post-run analysis.
 Usage (background it, no shell timeout):
   LLM_BACKEND=anthropic LLM_MODEL=<model> LLM_EFFORT=high \\
     .venv/bin/python -m tycho.harness.run_parallel --approach tycho \\
-      --games <id1>,<id2>,<id3> --out-dir results/A2v3 --viz
+      --games <id1>,<id2>,<id3> --out-dir results/<run> --viz
 """
 
 from __future__ import annotations
@@ -41,6 +41,15 @@ from tycho.harness.record_slim import slim_record
 from tycho.harness.run_hooks import worker_environment
 
 REPO = Path(__file__).resolve().parent.parent.parent  # harness/ -> tycho/ -> repo root
+
+
+def _reportability_gate_failed(
+    *,
+    required: bool,
+    n_reportable: int,
+    n_requested: int,
+) -> bool:
+    return required and n_reportable != n_requested
 
 
 def _error_label(error: BaseException) -> str:
@@ -82,16 +91,10 @@ def _diagnostic_path(out_dir: Path, *parts: str) -> Path | None:
 
 def _recorded_run_config(file_applied: dict[str, str] | None = None) -> tuple[dict, dict]:
     from tycho.config import recorded_config
-    from tycho.serving.llm_client import LLMConfig, public_identity
+    from tycho.serving.llm_client import LLMConfig, run_identity
 
-    cfg = LLMConfig.from_env()
-    identity = public_identity(cfg)
-    snapshot = recorded_config(
-        file_applied=file_applied,
-        api_protocol=identity["api_protocol"],
-        model=identity["model"],
-    )
-    return snapshot, identity
+    identity = run_identity(LLMConfig.from_env())
+    return recorded_config(file_applied=file_applied), identity
 
 
 def _world_model_enabled() -> bool:
@@ -475,7 +478,7 @@ def _atomic_result(path: Path, value: dict, *, indent: int | None = None) -> Non
 _MANIFEST_RESULT_KEYS = (
     "rhae", "levels", "mode", "wall_clock_s", "stop_reason", "total_actions",
     "completed_level_actions", "unfinished_level_index", "unfinished_level_actions",
-    "total_actions_including_unfinished", "inference_budget",
+    "total_actions_including_unfinished", "inference_budget", "cost_accounting",
 )
 
 
@@ -484,6 +487,53 @@ def _manifest_result(result: dict) -> dict:
     if result.get("wm_activity"):
         item["wm_activity"] = result["wm_activity"]
     return item
+
+
+def _prior_record_sources(final_path: Path, partial_path: Path) -> tuple[list[str], float]:
+    """Rank a game's earlier records for a resume: newest first, final record first on a tie.
+
+    A resumed worker writes ``.partial_<game>.json`` at level completions and removes it only when
+    it writes its own final record. If it is killed in between, the sidecar is newer than the
+    final record left by the attempt before it and holds reasoning for steps that record lacks.
+    Both are returned so the harness can take each replayed step from the newest record that
+    describes it. The wall-clock carried forward is the largest any record reports.
+    """
+    ranked: list[tuple[float, int, str]] = []
+    wall_s = 0.0
+    for order, cand in enumerate((final_path, partial_path)):
+        try:
+            prev = json.loads(cand.read_text())
+            modified = cand.stat().st_mtime
+        except Exception:  # noqa: BLE001 - absent or unreadable records are simply not sources
+            continue
+        if not isinstance(prev, dict):
+            continue
+        wall_s = max(wall_s, float(prev.get("wall_clock_s") or 0.0))
+        if prev.get("trace"):
+            ranked.append((-modified, order, str(cand)))
+    return [path for _, _, path in sorted(ranked)], wall_s
+
+
+def _latest_record(out_dir: Path, short: str) -> dict:
+    """The newest durable record of a game: the final record or a newer partial sidecar."""
+    best: dict = {}
+    best_key = None
+    for order, path in enumerate((out_dir / f"game_{short}.json", out_dir / f".partial_{short}.json")):
+        try:
+            record = json.loads(path.read_text())
+            key = (path.stat().st_mtime, -order)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(record, dict) and (best_key is None or key > best_key):
+            best, best_key = record, key
+    return best
+
+
+def _is_reportable_result(result: dict) -> bool:
+    """Return whether a game produced a clean score suitable for the headline mean."""
+    return not str(result.get("mode", "")).startswith(
+        ("ERROR", "PARTIAL", "BLOCKED")
+    )
 
 
 def _authoritative_manifest_results(
@@ -530,8 +580,8 @@ def _run_one(
         import shutil
         from tycho.harness.resume import GameJournal
         arc = _new_arcade(operation_mode)
-        # Durable per-game workspace + resume journal under the out-dir, so a mid-game kill (LLM
-        # outage / cred lapse) can be replayed instead of restarted. ws/<game> holds the agent's
+        # Durable per-game workspace + resume journal under the out-dir, so a game interrupted
+        # mid-play (for example by a provider outage) can be replayed instead of restarted. ws/<game> holds the agent's
         # evolving files; resume/<game> holds the action log and bounded exact checkpoint.
         ws_root_path = out_dir / "ws"
         ws_root = str(ws_root_path)
@@ -565,21 +615,9 @@ def _run_one(
             except Exception:  # noqa: BLE001 — live-view convenience must never break the run
                 pass
 
-        prior_source = None
-        prior_wall_s = 0.0
-        if resume:
-            for cand in (final_path, partial_path):
-                if not cand.exists():
-                    continue
-                try:
-                    prev = json.loads(cand.read_text())
-                except Exception:  # noqa: BLE001
-                    continue
-                if prev.get("trace"):
-                    prior_source = str(cand)
-                prior_wall_s = max(prior_wall_s, float(prev.get("wall_clock_s") or 0.0))
-                if prior_source:
-                    break
+        prior_source, prior_wall_s = (
+            _prior_record_sources(final_path, partial_path) if resume else ([], 0.0)
+        )
 
         rec = run_env(build(), arc, game_id, baselines, seed=seed, keep_frames=viz,
                       journal=journal, ws_root=ws_root,
@@ -587,7 +625,7 @@ def _run_one(
                       on_level_complete=_on_level if viz else None,
                       # on resume, harvest replayed turns' reasoning from the prior partial sidecar so
                       # the trace record retains replayed-turn reasoning after resume.
-                      reasoning_source=prior_source if viz else None)
+                      reasoning_source=(prior_source or None) if viz else None)
         if resume and prior_wall_s:
             rec.wall_clock_s = round(float(rec.wall_clock_s or 0.0) + prior_wall_s, 2)
         # Write the ALREADY-SLIM, deduped record (lossless): drops accumulating per-frame files
@@ -603,7 +641,10 @@ def _run_one(
         d = diagnose_env(rec)
         # rec.error is set if the game ended on a mid-run exception (partial record,
         # but the trace up to the failure is preserved and saved above).
-        mode = f"PARTIAL:{rec.error.split(':')[0]}" if rec.error else d.failure_mode
+        if rec.error:
+            mode = f"PARTIAL:{rec.error.split(':')[0]}"
+        else:
+            mode = d.failure_mode
         return {"game": short, "rhae": rec.env_score, "levels": rec.levels_completed,
                 "mode": mode, "wall_clock_s": rec.wall_clock_s,
                 "stop_reason": rec.stop_reason,
@@ -613,6 +654,7 @@ def _run_one(
                 "unfinished_level_actions": rec.unfinished_level_actions,
                 "total_actions_including_unfinished": rec.total_actions_including_unfinished,
                 "inference_budget": rec.inference_budget,
+                "cost_accounting": rec.cost_accounting,
                 "wm_activity": _wm_activity(rec_d) if (viz and _world_model_enabled()) else None}
     except Exception as e:  # noqa: BLE001 — deliberately broad; isolate the failure
         import traceback
@@ -772,7 +814,7 @@ def _worker_main(args, build, games, operation_mode, out_dir: Path) -> int:
             )
         except Exception:  # noqa: BLE001 - result is authoritative; telemetry is best-effort
             pass
-        return 0 if state == "finished" else 2
+        return 0 if state in {"finished", "paused"} else 2
     finally:
         stop_heartbeat.set()
         heartbeat.join(timeout=2)
@@ -910,11 +952,18 @@ def main():
     # auditable. It is near-free (frame capture
     # is a 64x64 nested-list copy, no extra LLM calls, no prompt change → arm-neutral; --viz records
     # are actually ~same size since they also trigger slim_record's dedup). Use --no-viz only for a
-    # deliberately cheap headline-RHAE-only run. (Frames are also recoverable post-hoc via
-    # tycho.harness.backfill_frames, but capturing live is simpler and gives the verbatim transcript.)
+    # deliberately cheap headline-RHAE-only run.
     ap.add_argument("--viz", action=argparse.BooleanOptionalAction, default=True,
                     help="capture frames + full LLM I/O per step for analysis (default ON)")
     ap.add_argument("--max-workers", type=int, default=0, help="0 = all games at once")
+    ap.add_argument(
+        "--require-all-reportable",
+        action="store_true",
+        help=(
+            "exit nonzero unless every requested game has a clean reportable result; "
+            "use for runs that will be reported"
+        ),
+    )
     ap.add_argument("--resume", action="store_true",
                     help="skip games already finished CLEANLY in --out-dir (no error/PARTIAL); "
                          "re-run missing, errored, or PARTIAL (infra-killed) games. Lets a "
@@ -1094,7 +1143,6 @@ def main():
               flush=True)
 
     workers = args.max_workers or max(len(games), 1)
-
     def _agg_throughput(result_index=None):
         """Aggregate per-call token counts from the saved game_*.json traces, so the manifest
         carries runtime telemetry for comparing serving configurations:
@@ -1105,7 +1153,7 @@ def main():
         per game instead of summing cumulative values repeatedly."""
         tin = tout = lat = calls = cache_read = cache_write = length_stops = max_tokens_out = 0
         # per-game peak single-prompt size (the context-overflow early-warning: a game whose peak
-        # nears --max-model-len risks a late ctx-400, as one game did at 240,315 tok). Captured from each
+        # nears the model's context window risks a late context-limit error). Captured from each
         # call's per-request input size when available (llm_calls[].tokens_in is the single-call input).
         peak_prompt_per_game: dict = {}
 
@@ -1186,8 +1234,7 @@ def main():
             "tokens_in": tin, "tokens_out": tout, "model_calls": calls,
             "cache_read": cache_read, "cache_write": cache_write,
             # client-side prefix-cache reuse: cache_read / total input. NOTE this is the AGENT's view
-            # (what the provider reported as cached); the vLLM server log's "Prefix cache hit rate" is
-            # the authoritative serving-side number; capture it separately.
+            # (what the provider reported as cached).
             "prefix_cache_hit_rate": (
                 round(cache_read / (tin + cache_read + cache_write), 3)
                 if (tin + cache_read + cache_write) else None
@@ -1202,23 +1249,24 @@ def main():
             "mean_call_latency_s": round(lat / calls / 1000, 1) if calls else 0,
         }
 
-    def _is_reportable(v):
-        """A game is REPORTABLE iff it finished cleanly — not ERROR (crashed) and not PARTIAL
-        (infra-killed mid-run: timeout, cred lapse, kill). A PARTIAL game's env_score is a partial,
-        truncated number; averaging it into the experiment mean understates RHAE and isn't comparable.
-        The clean mean is the headline; the raw mean is kept for completeness."""
-        return not str(v.get("mode", "")).startswith(("ERROR", "PARTIAL"))
-
     def _write_manifest_unlocked():
         manifest_results = _authoritative_manifest_results(
             out_dir, requested_shorts, results
         )
         mean = sum(v["rhae"] for v in manifest_results.values()) / max(len(manifest_results), 1)
-        _clean = [v["rhae"] for v in manifest_results.values() if _is_reportable(v)]
+        _clean = [
+            v["rhae"]
+            for v in manifest_results.values()
+            if _is_reportable_result(v)
+        ]
         mean_clean = (sum(_clean) / len(_clean)) if _clean else None
         n_partial = sum(
             1 for v in manifest_results.values()
             if str(v.get("mode", "")).startswith("PARTIAL")
+        )
+        n_blocked = sum(
+            1 for v in manifest_results.values()
+            if str(v.get("mode", "")).startswith("BLOCKED")
         )
         # compute_s = SUM of per-game wall (serial-equivalent); elapsed_s = TRUE wall-clock of
         # the run at this parallelism. Both are needed for latency analysis: elapsed at a known
@@ -1237,13 +1285,12 @@ def main():
         # is now visible as "prompt_caching": false right here in the manifest).
         _ctx = resolve_context_config().resolved()
         # Stamp the per-model vision profile (render scale + image-fidelity claim) so a wrong render
-        # scale (e.g. Qwen rendered at 6px → downscaled, image NOT 1-token/cell) is visible here too.
+        # scale for the model in use is visible here too.
         _vp = vision_profile(os.environ.get("LLM_MODEL", ""))
         manifest = {"approach": args.approach, "model": _llm_identity["model"],
              "seed": args.seed,                                    # the --seed (was accepted but unstamped)
-             "effort": (os.environ.get("TYCHO_EFFORT") or os.environ.get("A5_ORCH_EFFORT")
-                        or os.environ.get("LLM_EFFORT", "")),
-             "mode": _mode, "backend": _llm_identity["api_protocol"],
+             "effort": os.environ.get("TYCHO_EFFORT") or os.environ.get("LLM_EFFORT", ""),
+             "mode": _mode, "backend": _llm_identity["backend"],
              "arcade_operation_mode": operation_mode.value,
              "context_config": _ctx,
              "vision": {"render_scale": _vp.render_scale, "lossless_cells": _vp.lossless_cells,
@@ -1253,6 +1300,7 @@ def main():
              "git_version": _run_spec.get("initial_git_version", _GIT_VERSION),
              "coordinator_git_version": _GIT_VERSION,
              "workers": workers,
+             "scheduling": {"require_all_reportable": args.require_all_reportable},
              "n_requested": len(requested_shorts),
              "n_finished": len(manifest_results),
              "n_pending": len(pending_games),
@@ -1262,12 +1310,12 @@ def main():
              "parallelism_x": round(compute_s / max(1e-9, _elapsed_s()), 1),
              "throughput": _agg_throughput(manifest_results),      # tokens, tok/s, prefill:decode
              "wm_plan_coverage": _coverage_agg(manifest_results),  # WM-correct / planned share of completed levels
-             # mean_rhae = raw mean over ALL games (incl. PARTIAL/ERROR, which score low/0). mean_rhae_clean
-             # = mean over REPORTABLE games only (cleanly finished) — the headline for an experiment;
-             # n_partial games are infra-killed and non-reportable. Both are kept so the gap is visible.
+             # mean_rhae = raw mean over all games, including non-reportable
+             # PARTIAL/ERROR/BLOCKED rows. mean_rhae_clean is the headline mean
+             # over cleanly finished games; both remain so the gap is visible.
              "mean_rhae": round(mean, 3),
              "mean_rhae_clean": (round(mean_clean, 3) if mean_clean is not None else None),
-             "n_reportable": len(_clean), "n_partial": n_partial,
+             "n_reportable": len(_clean), "n_partial": n_partial, "n_blocked": n_blocked,
              "games": list(manifest_results), "requested_games": requested_shorts,
              "per_game": manifest_results}
         _atomic_result(out_dir / "manifest.json", manifest, indent=2)
@@ -1296,7 +1344,7 @@ def main():
         return
     # One lightweight supervisor thread per game can sleep during backoff without consuming a
     # model slot. The semaphore alone limits active child processes to --max-workers.
-    slot = threading.Semaphore(workers)
+    slot = threading.Semaphore(max(1, workers))
     with ThreadPoolExecutor(max_workers=max(len(games), 1)) as ex:
         futs = {
             ex.submit(
@@ -1349,13 +1397,19 @@ def main():
 
     n_err = sum(1 for v in results.values() if str(v["mode"]).startswith("ERROR"))
     n_partial = sum(1 for v in results.values() if str(v["mode"]).startswith("PARTIAL"))
+    n_blocked = sum(1 for v in results.values() if str(v["mode"]).startswith("BLOCKED"))
     mean = sum(v["rhae"] for v in results.values()) / max(len(results), 1)
-    _clean = [v["rhae"] for v in results.values() if _is_reportable(v)]
+    _clean = [
+        v["rhae"]
+        for v in results.values()
+        if _is_reportable_result(v)
+    ]
     mean_clean = (sum(_clean) / len(_clean)) if _clean else float("nan")
-    # The CLEAN mean (reportable games only) is the headline; PARTIAL games are infra-killed and
-    # non-reportable (averaging their truncated scores understates RHAE).
+    # The clean mean is the headline. Partial, error, and blocked rows are not
+    # comparable game results and remain visible only in the raw mean.
     print(f"\nmean RHAE clean: {mean_clean:.2f} over {len(_clean)} reportable "
-          f"({n_partial} PARTIAL, {n_err} ERROR excluded) | raw mean (all {len(results)}): {mean:.2f} "
+          f"({n_partial} PARTIAL, {n_err} ERROR, {n_blocked} BLOCKED excluded) | "
+          f"raw mean (all {len(results)}): {mean:.2f} "
           f"-> {args.out_dir}/manifest.json", flush=True)
     # WM/PLANNING COVERAGE headline: over every level completed across all games, the share with a
     # correct final-model world model and the share the planner found a path for. Tells "how much did
@@ -1366,14 +1420,27 @@ def main():
         print(f"WM/plan coverage: correct WM on {_cov['wm_correct_levels']}/{_t} completed levels "
               f"({100*_cov['wm_correct_frac']:.0f}%), planned path on {_cov['plan_levels']}/{_t} "
               f"({100*_cov['plan_frac']:.0f}%)", flush=True)
-    # Runtime telemetry headline: hardware, parallelism, and token throughput.
+    # Runtime telemetry headline: operator label (if set), parallelism, and token throughput.
     tp = _agg_throughput()
-    _gpu = os.environ.get("RUN_HARDWARE", "GPU?")
+    _label = os.environ.get("RUN_HARDWARE", "").strip()
+    _label = f"{_label} | " if _label else ""
     _wall = _elapsed_s()
-    print(f"runtime: {_gpu} | {workers} workers, {sum((v.get('wall_clock_s') or 0) for v in results.values())/max(_wall,1e-9):.1f}x parallel | "
+    print(f"runtime: {_label}{workers} workers, {sum((v.get('wall_clock_s') or 0) for v in results.values())/max(_wall,1e-9):.1f}x parallel | "
           f"wall {_wall/3600:.2f}h | decode {tp['decode_tok_s_aggregate']:.0f} tok/s agg "
           f"({tp['decode_tok_s_per_stream']:.0f}/stream) | prefill:decode {tp['prefill_decode_ratio']}:1 | "
           f"{tp['model_calls']} calls @ {tp['mean_out_tokens_per_call']} out-tok, {tp['mean_call_latency_s']}s/call", flush=True)
+    if _reportability_gate_failed(
+        required=args.require_all_reportable,
+        n_reportable=len(_clean),
+        n_requested=len(requested_shorts),
+    ):
+        print(
+            f"REPORTABILITY GATE FAILED: {len(_clean)}/{len(requested_shorts)} "
+            "requested games are reportable",
+            flush=True,
+        )
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

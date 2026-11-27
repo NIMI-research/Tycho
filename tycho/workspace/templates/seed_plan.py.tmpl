@@ -88,6 +88,15 @@ def _write_validated_artifact(plan, renders, method, elapsed):
         "validation": "canonical world_model replay reached level_complete",
         "elapsed_s": round(float(elapsed), 3),
     }
+    if any((np.asarray(render) == wmlib.UNKNOWN).any() for render in renders):
+        # A predicted grid with unclaimed (UNKNOWN) cells never hashes equal to an observation.
+        # Keep the predicted grids next to the artifact so the plan follower can compare only the
+        # cells the model claimed. The hashes above still identify each grid.
+        expected_path = "notes/validated_plan_expected.npz"
+        np.savez_compressed(expected_path, **{
+            f"step_{i}": np.asarray(render, dtype=np.int16) for i, render in enumerate(renders)
+        })
+        artifact["expected_grids_file"] = expected_path
     path = "notes/validated_plan.json"
     with open(path, "w") as f:
         json.dump(artifact, f, separators=(",", ":"))

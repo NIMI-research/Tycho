@@ -45,6 +45,31 @@ def _check_path_escape_blocked(root: Path) -> dict[str, bool]:
     }
 
 
+def test_game_js_allows_direct_collection_symlink(tmp_path: Path) -> None:
+    archive = tmp_path / "archive" / "run"
+    archive.mkdir(parents=True)
+    _write_json(
+        archive / "game_game01.json",
+        _minimal_env("game01-abc", [{
+            "turn": 1,
+            "action": "ACTION1",
+            "state": "GameState.NOT_FINISHED",
+            "levels_completed": 0,
+            "frame_changed": True,
+            "frame": [[0]],
+            "reasoning": {},
+        }]),
+    )
+    results = tmp_path / "viewer"
+    results.mkdir()
+    (results / "selected").symlink_to(archive, target_is_directory=True)
+
+    body = serve._game_js(results, "selected", "game01")
+
+    assert body is not None
+    assert b'"action": "ACTION1"' in body
+
+
 def _check_terminal_cache_invalidation(root: Path) -> dict[str, bool]:
     serve._CACHE.clear()
     results = root / "results"
@@ -83,7 +108,13 @@ def _check_manifest_step_counts(root: Path) -> dict[str, bool]:
     run.mkdir(parents=True)
     _write_json(run / "manifest.json", {
         "per_game": {
-            "game01": {"rhae": 12.5, "levels": 1, "wall_clock_s": 3.0, "total_actions": 2}
+            "game01": {
+                "rhae": 12.5,
+                "levels": 1,
+                "wall_clock_s": 3.0,
+                "total_actions": 0,
+                "total_actions_including_unfinished": 2,
+            }
         },
     })
     _write_json(run / "game_game01.json", _minimal_env("game01-abc", [

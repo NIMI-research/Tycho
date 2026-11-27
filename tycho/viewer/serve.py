@@ -25,6 +25,7 @@ from tycho.viewer.viz import (HTML, ARC16, build_steps, _env_records, _env_token
                       _price_for)  # single-sourced render + cost logic
 
 REPO = Path(__file__).resolve().parent.parent.parent  # viewer/ -> tycho/ -> repo root
+_SAFE_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _run_dirs(results_dir: Path) -> list[Path]:
@@ -63,7 +64,7 @@ def _run_meta(d: Path) -> dict:
             pass
     # run_time drives the newest-first dropdown sort + the date label. Prefer the MANIFEST's mtime
     # (written once when the run finishes) over the run DIR's mtime: dir mtime is bumped by any later
-    # file op inside it (resume-journal cleanup, rsync copies, a stray .DS_Store), which made every
+    # file op inside it (resume-journal cleanup, a copy, a stray .DS_Store), which made every
     # touched run falsely read as "today". manifest.json is not rewritten by those ops, so its mtime
     # is the stable ≈finish time. Fall back to the dir mtime only for runs with no manifest.
     try:
@@ -87,10 +88,17 @@ def _run_model(d: Path, meta: dict) -> str:
 
 
 def _safe_run_dir(results_dir: Path, run_id: str) -> Path | None:
-    """Resolve results/<run_id> and reject URL path traversal outside results_dir."""
+    """Resolve one direct child run and reject URL path traversal.
+
+    A curated collection intentionally materializes direct child symlinks to
+    archived run directories. Keep the URL component lexical and safe, while
+    allowing that explicit filesystem indirection.
+    """
+    if _SAFE_RUN_ID.fullmatch(run_id) is None:
+        return None
     try:
         root = results_dir.resolve()
-        d = (root / run_id).resolve()
+        d = root / run_id
         d.relative_to(root)
     except (ValueError, OSError):
         return None
@@ -155,8 +163,8 @@ def _run_manifest(d: Path) -> dict | None:
         stats_by_short = {}
         wanted = set(mj["per_game"])
         # LAZY LISTING (default): the per-game token/cost/step sweep below must read+parse every full
-        # game_*.json (traces run to tens of MB). With a large results/ (15GB, 360+ records) that made
-        # the index take >60s and time out. The manifest already carries levels/rhae/wall for the row,
+        # game_*.json (traces run to tens of MB). With a large results/ directory that made
+        # the index slow enough to time out. The manifest already carries levels/rhae/wall for the row,
         # so token/$ is cosmetic-on-listing — skip the heavy sweep and fill $ on demand when a game is
         # opened. Set TYCHO_VIEWER_LIST_COST=1 to restore the eager sweep (small results/ only).
         if os.environ.get("TYCHO_VIEWER_LIST_COST") == "1":
@@ -176,7 +184,10 @@ def _run_manifest(d: Path) -> dict | None:
             # "?": the manifest already carries the action count. Prefer the real trace step count when
             # we have it (eager mode), else fall back to the manifest's total_actions.
             if n_steps is None:
-                n_steps = v.get("total_actions", v.get("total_actions_including_unfinished"))
+                n_steps = v.get(
+                    "total_actions_including_unfinished",
+                    v.get("total_actions"),
+                )
             games.append({"id": short, "steps": (n_steps if n_steps is not None else "?"),
                           "levels": v.get("levels", 0),
                           "rhae": round(v.get("rhae", 0.0) or 0.0, 2),
@@ -445,7 +456,7 @@ def _status_budget(game: dict) -> str:
     spent = float(cost or 0.0)
     shown_pct = float(pct or 0.0)
     return (
-        "<div class='budget' title='Public-list USD-equivalent inference spend'>"
+        "<div class='budget' title='List-price inference cost'>"
         f"<span>${spent:,.2f} / ${cap:,.0f}</span>"
         f"<progress value='{min(max(shown_pct, 0.0), 100.0):.3f}' max='100'></progress>"
         f"<small>{shown_pct:.1f}%"
@@ -706,6 +717,15 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(b"not found", code=404)
 
 
+def serve_results(results_dir: str | Path, *, host: str = "127.0.0.1", port: int = 8900) -> None:
+    """Serve one already-materialized results directory."""
+    _Handler.results_dir = Path(results_dir).resolve()
+    runs = _run_dirs(_Handler.results_dir)
+    print(f"serving {len(runs)} run(s) from {_Handler.results_dir} at "
+          f"http://{host}:{port}  (refresh anytime; no build step)", flush=True)
+    ThreadingHTTPServer((host, port), _Handler).serve_forever()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("results_dir", nargs="?", default=str(REPO / "results"),
@@ -713,11 +733,7 @@ def main():
     ap.add_argument("--port", type=int, default=8900)
     ap.add_argument("--host", default="127.0.0.1")
     args = ap.parse_args()
-    _Handler.results_dir = Path(args.results_dir).resolve()
-    runs = _run_dirs(_Handler.results_dir)
-    print(f"serving {len(runs)} run(s) from {_Handler.results_dir} at "
-          f"http://{args.host}:{args.port}  (refresh anytime; no build step)", flush=True)
-    ThreadingHTTPServer((args.host, args.port), _Handler).serve_forever()
+    serve_results(args.results_dir, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

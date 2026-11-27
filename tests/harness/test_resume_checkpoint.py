@@ -36,7 +36,7 @@ def test_exact_checkpoint_restores_files_deletions_and_actor_state(tmp_path: Pat
     (workspace / "world_model.py").write_text("MODEL = 1\n")
     (workspace / "notes").mkdir()
     (workspace / "notes" / "belief.md").write_text("known\n")
-    (workspace / "latent.bin").write_bytes(b"\x00\xffstate")
+    (workspace / "state.bin").write_bytes(b"\x00\xffstate")
     _record(journal, workspace, 0, {"history": ["turn 0"], "counter": 1})
 
     # Simulate an interrupted next turn that edited, deleted, and added visible files.
@@ -49,7 +49,7 @@ def test_exact_checkpoint_restores_files_deletions_and_actor_state(tmp_path: Pat
 
     assert (workspace / "world_model.py").read_text() == "MODEL = 1\n"
     assert (workspace / "notes" / "belief.md").read_text() == "known\n"
-    assert (workspace / "latent.bin").read_bytes() == b"\x00\xffstate"
+    assert (workspace / "state.bin").read_bytes() == b"\x00\xffstate"
     assert not (workspace / "future.txt").exists()
     assert journal.load_actor_state(checkpoint) == {"history": ["turn 0"], "counter": 1}
 

@@ -5,8 +5,8 @@
   - trigger  = a BUILDER agent triggered on (ACTION_SUBMITTED ∧ world model has ≥1 inaccuracy) + the
                ACTOR triggered on AGENT_DONE("builder"); the harness fires the builder, not the actor.
 
-Agents may be LLM-backed or Python-backed. The level-boundary consolidator uses the stable agent id
-`scribe` for configuration compatibility.
+Agents may be LLM-backed or Python-backed. The level-boundary agent keeps the stable id `scribe`
+for configuration compatibility.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ class Event(str, Enum):
 
     GAME_START = "game_start"            # the game's first frame (after reset)
     LEVEL_START = "level_start"          # the first frame of any level (incl. level 0)
-    LEVEL_COMPLETE = "level_complete"    # a level was just solved (the scribe's trigger)
+    LEVEL_COMPLETE = "level_complete"    # a level was just solved (boundary consolidation trigger)
     GAME_OVER_RESET = "game_over_reset"  # same-level reset after API GAME_OVER
     GAME_COMPLETE = "game_complete"      # the final level solved / game won
     WM_UPDATED = "wm_updated"            # world_model.py was edited (by any agent)

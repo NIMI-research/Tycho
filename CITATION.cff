@@ -11,5 +11,18 @@ authors:
     given-names: Sahar
 repository-code: "https://github.com/NIMI-research/Tycho"
 license: Apache-2.0
-version: 0.1.0
-date-released: 2026-07-29
+version: 0.2.0
+date-released: 2026-11-27
+preferred-citation:
+  type: article
+  title: "Tycho: Active Abstraction with Programmatic World Models for ARC-AGI-3"
+  authors:
+    - family-names: Lehmann
+      given-names: Jens
+    - family-names: Aioanei
+      given-names: Andrei
+    - family-names: Vahdati
+      given-names: Sahar
+  year: 2026
+  journal: "arXiv preprint arXiv:2607.28287"
+  url: "https://arxiv.org/abs/2607.28287"

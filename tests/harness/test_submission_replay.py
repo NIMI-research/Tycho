@@ -44,15 +44,36 @@ def _record(game_id: str = "aa00-version") -> dict:
     }
 
 
+# A run manifest as the runner writes it.
+_FULL_MANIFEST = {
+    "approach": "tycho",
+    "mode": "orchestrator",
+    "seed": 3,
+    "model": "test-model",
+    "backend": "anthropic",
+    "effort": "high",
+    "git_version": "abc1234",
+    "coordinator_git_version": "abc1234",
+    "run_spec_fingerprint": "f" * 64,
+    "n_requested": 1,
+    "n_finished": 1,
+    "n_reportable": 1,
+    "mean_rhae": 100.0,
+    "requested_games": ["aa00"],
+    "run_config": {"config_file": "configs/example.yaml", "by_section": {}},
+    "per_game": {"aa00": {"inference_budget": {"model": "test-model"}}},
+}
+# Scorecard metadata carries only the policy summary: approach, mode, seed and counts.
+_SCORECARD_SUMMARY = {
+    "approach": "tycho", "mode": "orchestrator", "seed": 3,
+    "n_requested": 1, "n_finished": 1, "n_reportable": 1,
+}
+
+
 def test_export_trace_from_run_dir(tmp_path):
     run = tmp_path / "run"
     run.mkdir()
-    (run / "manifest.json").write_text(json.dumps({
-        "seed": 0,
-        "model": "test-model",
-        "git_version": "abc123",
-        "requested_games": ["aa00"],
-    }))
+    (run / "manifest.json").write_text(json.dumps(_FULL_MANIFEST))
     (run / "game_aa00.json").write_text(json.dumps(_record()))
 
     out = tmp_path / "trace.json"
@@ -60,7 +81,7 @@ def test_export_trace_from_run_dir(tmp_path):
 
     assert out.exists()
     assert doc["schema"] == "tycho.arc_agi_3.submission_trace"
-    assert doc["source_manifests"][0]["model"] == "test-model"
+    assert doc["source_manifests"] == [_SCORECARD_SUMMARY]
     assert doc["games"][0]["short_id"] == "aa00"
     action = doc["games"][0]["actions"][0]
     assert action["action"] == "ACTION1"
@@ -351,6 +372,62 @@ def test_replay_trace_validates_and_closes_scorecard(tmp_path, monkeypatch):
     assert str(tmp_path) not in json.dumps(manifest)
 
 
+def test_scorecard_metadata_is_the_trace_hash_and_the_policy_summary(tmp_path, monkeypatch):
+    _Arcade.instances.clear()
+    monkeypatch.setattr(sr, "Arcade", _Arcade)
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "manifest.json").write_text(json.dumps(_FULL_MANIFEST))
+    (run / "game_aa00.json").write_text(json.dumps(_record()))
+    trace = tmp_path / "trace.json"
+    sr.export_trace(run, trace)
+
+    sr.replay_trace(trace, tmp_path / "replay", mode="offline")
+
+    sent = _Arcade.instances[-1].scorecard_kwargs
+    assert sent["opaque"] == {
+        "tycho_submission_trace_sha256": hashlib.sha256(trace.read_bytes()).hexdigest(),
+        "source_manifests": [_SCORECARD_SUMMARY],
+    }
+    assert sent["tags"] == ["tycho", "trace-replay"] and sent["source_url"] is None
+
+
+@pytest.mark.parametrize("field", ["source_manifests", "source_manifest"])
+def test_scorecard_metadata_is_summarised_from_either_trace_field(
+    tmp_path, monkeypatch, field
+):
+    _Arcade.instances.clear()
+    monkeypatch.setattr(sr, "Arcade", _Arcade)
+    recorded = {key: _FULL_MANIFEST[key] for key in (
+        "approach", "model", "seed", "effort", "mode", "backend", "git_version", "mean_rhae",
+        "n_reportable", "n_finished", "requested_games",
+    )}
+    doc = {
+        "schema": "tycho.arc_agi_3.submission_trace",
+        "schema_version": sr.TRACE_SCHEMA_VERSION,
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "source_run_dir": "run",
+        field: [recorded] if field == "source_manifests" else recorded,
+        "seed": 3,
+        "games": [sr.GameTrace.from_record(_record()).to_json()],
+    }
+    trace = tmp_path / "trace.json"
+    trace.write_text(json.dumps(doc))
+
+    sr.replay_trace(trace, tmp_path / "replay", mode="offline")
+
+    sent = _Arcade.instances[-1].scorecard_kwargs
+    assert sent["opaque"]["source_manifests"] == [{
+        "approach": "tycho", "mode": "orchestrator", "seed": 3, "n_finished": 1, "n_reportable": 1,
+    }]
+
+
+def test_scorecard_summary_keeps_only_well_typed_summary_fields():
+    assert sr._scorecard_summary(None) == {}
+    assert sr._scorecard_summary({"approach": "", "mode": 7, "seed": "3", "n_finished": True}) == {}
+    assert sr._scorecard_summary({"approach": "some.module.path", "mode": "a/b"}) == {}
+
+
 def test_replay_trace_fails_closed_on_frame_mismatch(tmp_path, monkeypatch):
     _Arcade.instances.clear()
     monkeypatch.setattr(sr, "Arcade", _Arcade)
@@ -408,3 +485,68 @@ def test_competition_replay_requires_api_key(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="API key is required"):
         sr.replay_trace(trace, tmp_path / "replay", competition=True, api_key="")
+
+
+def test_budget_cap_charges_spend_of_replayed_steps_from_cumulative_counters() -> None:
+    from tycho.harness.inference_budget import cap_trace_by_inference_cost, trace_step_costs
+    from tycho.serving.pricing import usage_cost_usd
+
+    model = "claude-opus-4-8"
+    usage = {"tokens_in": 1_000_000, "tokens_out": 0, "cache_read": 0, "cache_write": 0}
+    one = usage_cost_usd(usage, model)
+
+    def step(total, calls=1):
+        return {"action": "ACTION1", "levels_completed": 0, "reasoning": {
+            "llm_calls": [{"call_type": "freeform", "model": model, **usage}] * calls,
+            "token_stats": {key: total * value for key, value in usage.items()}, "calls": total,
+        }}
+
+    hollow = {"action": "ACTION1", "levels_completed": 0, "reasoning": None}
+    trace = [step(1), hollow, hollow, step(6), step(7), step(8)]
+
+    assert trace_step_costs(trace, cost_basis="call_log") == [one, 0, 0, one, one, one]
+    assert trace_step_costs(trace) == [one, 0, 0, 5 * one, one, one]
+    retained = cap_trace_by_inference_cost(trace, max_cost_per_game_usd=6 * one)
+    logged = cap_trace_by_inference_cost(trace, max_cost_per_game_usd=6 * one, cost_basis="call_log")
+    assert len(retained.trace) == 4 and retained.cap_triggered
+    assert retained.stop_reason == "inference_cost_game_limit"
+    assert retained.original_cost_usd == 8 * one
+    assert len(logged.trace) == 6 and not logged.cap_triggered and logged.original_cost_usd == 4 * one
+    # The spend of the two replayed steps is known only in total; nothing is hidden from the sum.
+    assert retained.steps_charged_at_recovery == 2 and not retained.cost_is_lower_bound
+    assert logged.steps_charged_at_recovery == 0 and not logged.cost_is_lower_bound
+
+
+def test_budget_cap_flags_a_lower_bound_when_builder_calls_of_replayed_steps_are_unknown() -> None:
+    from tycho.harness.inference_budget import cap_trace_by_inference_cost
+    from tycho.serving.pricing import usage_cost_usd
+
+    model = "claude-opus-4-8"
+    usage = {"tokens_in": 1_000_000, "tokens_out": 0, "cache_read": 0, "cache_write": 0}
+    one = usage_cost_usd(usage, model)
+
+    def call(call_type):
+        return {"call_type": call_type, "model": model, **usage}
+
+    def step(actor_total, calls, call_counter):
+        return {"action": "ACTION1", "levels_completed": 0, "reasoning": {
+            "llm_calls": calls,
+            "token_stats": {key: actor_total * value for key, value in usage.items()},
+            "calls": call_counter,
+        }}
+
+    hollow = {"action": "ACTION1", "levels_completed": 0, "reasoning": None}
+    # Old records: the token counters hold actor calls only. The builder call of the first step is
+    # logged and charged; whatever the builder spent on the replayed step is in no source.
+    trace = [step(1, [call("freeform"), call("builder")], 2), hollow, step(3, [call("freeform")], 6)]
+
+    result = cap_trace_by_inference_cost(trace, max_cost_per_game_usd=100 * one)
+
+    assert result.original_cost_usd == pytest.approx(4 * one)   # 3 actor + 1 logged builder
+    assert result.cost_is_lower_bound and result.steps_charged_at_recovery == 1
+    record = {"game_id": "aa00-0000", "n_levels": 1, "baselines": [5], "trace": trace}
+    _, budget = sr._materialized_budget_record(
+        record, max_cost_per_game_usd=100 * one, max_cost_per_level_usd=0.0, default_model=model
+    )
+    assert budget["cost_basis"] == "retained_trajectory"
+    assert budget["cost_is_lower_bound"] is True and budget["steps_charged_at_recovery"] == 1

@@ -7,7 +7,7 @@ maintain notes or an executable world model.
 Levels start from a fresh grid, so turns are nested under the level and the turn counter resets at
 each boundary:
     <root>/<game>/
-      level_0/turn_000.txt      grid, SPACE-SEPARATED single chars (one token/cell, #16)
+      level_0/turn_000.txt      grid, SPACE-SEPARATED single chars (one token/cell)
       level_0/turn_000.png      rendered grid (auto)
       level_0/turn_000.json     {level, turn, action, x, y, state, available}
       level_0/diff_000_001.txt  exact cell deltas within the level (count + bbox + list)
@@ -25,18 +25,27 @@ import json
 import os
 import shutil
 import tempfile
+import zipfile
 from pathlib import Path
 
 import numpy as np
 
 from tycho.workspace.version_store import SNAPSHOT_SCHEMA, WorkspaceVersionStore
 
-# Grid serialization format (TYCHO_GRID_FORMAT). Measured token cost vs spaced_hex on a real
-# 64x64 frame (Gemma tokenizer): dense 0.51x (merges cells — NOT addressable), spaced 1.0x,
-# spaced_rownum 1.04x, spaced_grid8 1.09x, json 1.51x. Default spaced_grid8: row numbers +
-# a '|' every 8 columns give orientation (so the LLM can locate diff coords like (1,29))
-# for only +9% tokens — directly mitigates the grid-disorientation we observed.
+# Grid serialization format (TYCHO_GRID_FORMAT). A dense format lets a tokenizer merge cells,
+# so individual cells stop being addressable; space-separated cells cost one token each.
+# Default spaced_grid8: row numbers + a '|' every 8 columns give orientation (so the LLM can
+# locate diff coords like (1,29)) for a small token overhead.
 GRID_FORMAT = os.environ.get("TYCHO_GRID_FORMAT", "spaced_grid8")
+
+# ARC-AGI-3's 16 display colors, in cell-value order (arc_agi.rendering.COLOR_MAP).
+# Keep observation rendering independent of the optional arcade/matplotlib imports.
+_ARC_RGB = np.array([
+    (255, 255, 255), (204, 204, 204), (153, 153, 153), (102, 102, 102),
+    (51, 51, 51), (0, 0, 0), (229, 58, 163), (255, 123, 204),
+    (249, 60, 49), (30, 147, 255), (136, 216, 241), (255, 220, 0),
+    (255, 133, 27), (146, 18, 49), (79, 204, 48), (163, 86, 214),
+], dtype=np.uint8)
 
 
 def grid_text(grid, fmt: str | None = None, col_stride: int = 8) -> str:
@@ -96,7 +105,7 @@ def _runs(cols: list[int]) -> str:
 
 def diff_text(prev, cur) -> str:
     """Compact cell deltas grouped by color transition, with contiguous cells collapsed to
-    rectangles/row-ranges (#15). A block recolor that used to be 38 one-cell lines becomes
+    rectangles/row-ranges. A block recolor that used to be 38 one-cell lines becomes
     one line ('9->8 rows 44-49, cols 36-41') — this matters a lot for context budget, since
     a diff is emitted every changing turn (the dominant context cost on editing-heavy games).
     Lossless: the exact cells are recoverable from the ranges."""
@@ -149,19 +158,42 @@ def _parse_grid_text(text: str) -> list[list[int]]:
     return out
 
 
+# Shown wherever an untouched seed model was consulted (planner, guard, level start): the seed's
+# transition() is the identity and its outcome() never completes, so such a result says nothing
+# about the game.
+SEED_MODEL_NOTE = "world_model.py is still the unedited seed template; it models nothing yet."
+
+
 class GameWorkspace:
     def __init__(self, game_id: str, root: str | None = None, render: bool = True,
                  available_actions: list | None = None, resume: bool = False,
-                 render_scale: int | None = None, seed_world_model: bool = True):
+                 render_scale: int | None = None, seed_world_model: bool = True,
+                 wm_variant: str = "single"):
         short = game_id.split("-")[0]
         base = Path(root) if root else Path(tempfile.mkdtemp(prefix="arcws_"))
         self.dir = base / short
         if root and not resume and self.dir.exists():
             shutil.rmtree(self.dir)
         (self.dir / "notes").mkdir(parents=True, exist_ok=True)
+        if wm_variant != "none":
+            wm_notes = self.dir / "notes" / "world_model.md"
+            if not wm_notes.exists():
+                # The prompts name this file; an empty placeholder avoids "no such file" tool errors.
+                wm_notes.write_text(
+                    "# World-model notes\n\nModel-relevant evidence, confirmed mechanics and open "
+                    "hypotheses. Empty until someone writes here.\n"
+                )
+        beliefs = self.dir / "notes" / "actor_beliefs.md"
+        if not beliefs.exists():
+            # The prompts name this file as the home of durable hypotheses; without a seed it never
+            # exists and per-level insight files end up holding the carry-forward instead.
+            beliefs.write_text(
+                "# Actor beliefs\n\nDurable hypotheses and verified mechanics for this game, kept across "
+                "levels. Empty until you write here; per-level details belong in notes/level_L_insights.md.\n"
+            )
         self.render = render
-        # px/cell for the frame PNG. The agent passes its per-model vision profile's scale (Qwen→32
-        # for 1-token-per-cell, others→6); None falls back to the old env/default for callers that
+        # px/cell for the frame PNG. The agent passes its per-model vision profile's scale; None
+        # falls back to the old env/default for callers that
         # don't supply one (tests, smoke). NOT read from env here so the model-aware choice can't be
         # silently overridden — the override (TYCHO_RENDER_SCALE) is resolved in vision.vision_profile.
         self.render_scale = render_scale
@@ -170,6 +202,12 @@ class GameWorkspace:
         # Exact resume restores the complete committed directory before constructing this object.
         # Do not refresh even harness-authored helpers here: changing any byte would make the
         # resumed workspace differ from the checkpoint the actor previously observed.
+        self.wm_variant = wm_variant
+        # Kept so world_model_is_seed() can tell an untouched seed from an authored model, also
+        # after a resume (which never rewrites the file).
+        self._wm_seed_source = (
+            self._world_model_seed_source(available_actions or []) if seed_world_model else None
+        )
         self._seed_worldmodel(available_actions or [], resume=resume, seed_world_model=seed_world_model)
         self._version_store = WorkspaceVersionStore(self.dir)
 
@@ -201,11 +239,36 @@ class GameWorkspace:
         # world_model.py is AGENT-AUTHORED: seed it only on a fresh start, preserve it on resume.
         wm_path = self.dir / "world_model.py"
         if not (resume and wm_path.exists()):
-            names = [a if isinstance(a, str) else a.name for a in available]
-            names = [n for n in names if n != "RESET"]
-            items = ", ".join(f'{{"action": "{n}", "row": None, "col": None}}' for n in names) or \
-                    '{"action": "ACTION1", "row": None, "col": None}'
-            wm_path.write_text(T.WORLD_MODEL.replace("{ACTIONS_LINE}", f"[{items}]"))
+            wm_path.write_text(self._world_model_seed_source(available))
+
+    def _world_model_seed_source(self, available: list) -> str:
+        """The seed world_model.py for this game: the template with actions() pre-filled."""
+        import tycho.workspace.wm_templates as T
+        names = [a if isinstance(a, str) else a.name for a in available]
+        names = [n for n in names if n != "RESET"]
+        items = ", ".join(f'{{"action": "{n}", "row": None, "col": None}}' for n in names) or \
+                '{"action": "ACTION1", "row": None, "col": None}'
+        return T.WORLD_MODEL.replace("{ACTIONS_LINE}", f"[{items}]")
+
+    def world_model_is_seed(self) -> bool:
+        """True while world_model.py is still the seed template (same syntax tree, so comment or
+        formatting changes do not count as an edit). False when the file is missing, was never
+        seeded, or cannot be compared."""
+        import ast
+        seed = getattr(self, "_wm_seed_source", None)
+        if not seed:
+            return False
+        try:
+            current = (self.dir / "world_model.py").read_text(errors="replace")
+        except OSError:
+            return False
+        if current == seed:
+            return True
+        try:
+            return (ast.dump(ast.parse(current), include_attributes=False)
+                    == ast.dump(ast.parse(seed), include_attributes=False))
+        except (SyntaxError, ValueError):
+            return False
 
     def _ldir(self, level: int) -> Path:
         d = self.dir / f"level_{level}"
@@ -239,8 +302,13 @@ class GameWorkspace:
     def record_terminal(self, level: int, terminal_grid, action: str = "", row=None, col=None) -> None:
         """Record a level's OBSERVED winning terminal in a SEPARATE channel (level_<L>/terminal.json),
         NOT as a turn_*.txt. The terminal is the goal-reached frame the winning action produced (the
-        modeled post-action state of this level); the agent never ACTS from it, so it is not a decision
-        frame and must not enter frames()/transitions() as ordinary dynamics. verify_outcome reads it as
+        modeled post-action state of this level): the LAST frame the OLD level rendered, which the
+        engine's strict append order puts at frame[-2] when the action entered a new level and at
+        frame[-1] on a final-level WIN or GAME_OVER. It is NEVER frame[0], the first decorative
+        animation tick. The caller selects it via tycho.harness.frame_stack.terminal_frame; this
+        method stores whatever grid it is handed, so a caller that open-codes an index silently
+        corrupts the render ground-truth below. The agent never ACTS from the terminal, so it is not
+        a decision frame and must not enter frames()/transitions() as ordinary dynamics. verify_outcome reads it as
         the render ground-truth: replay to the pre-win state, apply the winning action, then require
         outcome(s_terminal)=="level_complete" AND render(s_terminal)==this grid. pre_turn = the last observed decision
         turn of the level (the state the winning action was taken from)."""
@@ -285,7 +353,12 @@ class GameWorkspace:
         attempt_start, attempt_actions = self._attempt_prefix(level)
         event = {
             "level": level,
+            # `turn` is what the caller passes: the harness's cumulative per-level action count
+            # (earlier attempts and RESETs included). It names the evidence files and orders
+            # deaths, but it is NOT a frame index; `level_action_count` is the same value under an
+            # unambiguous name and `attempt_turn` (below) is the frame the action was taken from.
             "turn": turn_in_level,
+            "level_action_count": turn_in_level,
             "action": action,
             "row": row,
             "col": col,
@@ -296,6 +369,11 @@ class GameWorkspace:
         if attempt_start is not None:
             event["attempt_start"] = attempt_start
             event["attempt_actions"] = attempt_actions
+        attempt_turn = self._latest_turn_index(ld)
+        if attempt_turn is not None:
+            # index of the pre-fatal frame within the current attempt (turn_<N>.txt) — the frame
+            # the agent actually saw and acted on
+            event["attempt_turn"] = attempt_turn
         stem = self._death_stem(ld, turn_in_level)
         event["stem"] = stem
         (ld / f"{stem}.json").write_text(json.dumps(event))
@@ -310,6 +388,7 @@ class GameWorkspace:
     def record_animation_event(self, *, level: int, turn_in_level: int, action: str,
                                row=None, col=None, terminal: str = "nonterminal",
                                frames=None, selected_indices=None, decision=None,
+                               numeric_summary=None,
                                summary: str = "", reused: bool = False, skipped: str = "",
                                signature=None, frame_hash: str = "", keep_per_level: int = 5,
                                storage_root: str | None = None) -> dict | None:
@@ -366,13 +445,19 @@ class GameWorkspace:
             "selected_frame_indices": [int(i) for i in selected],
             "selected_frame_files": selected_frame_files,
             "all_frame_files": all_frame_files,
-            "decision": decision or {},
             "summary": summary,
             "summary_reused": bool(reused),
             "summary_skipped": skipped,
             "signature": signature,
             "selected_frame_hash": frame_hash,
         }
+        # Harness-computed verdicts are recorded only when the caller supplies them (it withholds
+        # them when model-facing animation verdicts are switched off): this file is readable by
+        # the model, directly and through wmlib.animation_index().
+        if decision is not None:
+            meta["decision"] = decision or {}
+        if numeric_summary is not None:
+            meta["numeric_summary"] = numeric_summary or {}
         (event_dir / "meta.json").write_text(json.dumps(meta))
         self._prune_animation_events(ld, keep_per_level)
         if storage_root is not None:
@@ -408,6 +493,18 @@ class GameWorkspace:
         )
         for p in events[:-keep_per_level]:
             shutil.rmtree(p, ignore_errors=True)
+
+    @staticmethod
+    def _latest_turn_index(ld: Path) -> int | None:
+        """Highest recorded turn index of the level's current attempt, or None without frames."""
+        best = None
+        for p in ld.glob("turn_*.txt"):
+            try:
+                n = int(p.stem.split("_")[1])
+            except (IndexError, ValueError):
+                continue
+            best = n if best is None or n > best else best
+        return best
 
     def _death_stem(self, ld: Path, turn_in_level: int) -> str:
         base = f"death_{turn_in_level:03d}"
@@ -521,6 +618,7 @@ class GameWorkspace:
                 p.unlink(missing_ok=True)
         for p in ld.glob("scene_*.json"):
             p.unlink(missing_ok=True)
+        self._invalidate_validated_plan(level)
         self.prev_grid = None
         self.turns = [t for t in self.turns if t.get("level") != level]
         cur = self.dir / ".current_frame.json"
@@ -533,27 +631,52 @@ class GameWorkspace:
                 cur.unlink(missing_ok=True)
         return archived
 
+    def _invalidate_validated_plan(self, level: int) -> None:
+        """Drop a validated-plan handoff anchored in the attempt that just ended.
+
+        The artifact is anchored to a (level, turn, grid) of the attempt it was planned in. After a
+        reset the turn counter restarts and the start frame usually recurs, so a plan that already
+        ended in GAME_OVER (or that the actor abandoned with RESET) would otherwise be recommended
+        again from its first action. A plan for a different level is left alone."""
+        artifact_path = self.dir / "notes" / "validated_plan.json"
+        try:
+            artifact = json.loads(artifact_path.read_text())
+            anchored_level = int(artifact["start"]["level"])
+        except OSError:
+            return
+        except (KeyError, TypeError, ValueError):
+            anchored_level = level   # unreadable handoff: nothing worth keeping
+        if anchored_level != int(level):
+            return
+        artifact_path.unlink(missing_ok=True)
+        (self.dir / "notes" / "validated_plan_expected.npz").unlink(missing_ok=True)
+
     def _render_png(self, path, grid) -> None:
-        # px/cell. The agent supplies render_scale from the model's vision profile (vision.py):
-        # Qwen3.x → 32 (2048x2048 → exactly 4096 visual tokens, one per ARC cell, no downscale);
-        # others → 6 (384x384, a layout aid). Fall back to the env/default only when no scale was
+        # px/cell. The agent supplies render_scale from the model's vision profile (vision.py).
+        # Fall back to the env/default only when no scale was
         # passed (tests/smoke). The model-aware path is the live one — see vision.vision_profile.
         scale = self.render_scale if self.render_scale is not None \
             else int(os.environ.get("TYCHO_RENDER_SCALE", "6"))
         try:
-            from arc_agi.rendering import frame_to_rgb_array
             from PIL import Image
-            arr = frame_to_rgb_array(0, np.asarray(grid), scale=scale)
-            Image.fromarray(np.asarray(arr, dtype=np.uint8)).save(path)
-        except Exception:
-            pass  # rendering is a convenience; never block a turn on it
+            cells = np.asarray(grid)
+            if (cells.ndim != 2 or not cells.size
+                    or not np.issubdtype(cells.dtype, np.integer)
+                    or np.any(cells < 0) or np.any(cells > 15)):
+                raise ValueError("observed grid must be a nonempty 2D integer array with colors 0–15")
+            if type(scale) is not int or scale <= 0:
+                raise ValueError("render scale must be a positive integer")
+            rgb = _ARC_RGB[cells].repeat(scale, axis=0).repeat(scale, axis=1)
+            Image.fromarray(rgb).save(path)
+        except Exception as exc:
+            raise RuntimeError(f"Observation PNG rendering failed for {Path(path).name}: {exc}") from exc
 
     def current_png(self, level: int, turn_in_level: int) -> bytes | None:
         p = self.dir / f"level_{level}" / f"turn_{turn_in_level:03d}.png"
         return p.read_bytes() if p.exists() else None
 
     def zoom(self, grid, r0: int, c0: int, r1: int, c1: int) -> str:
-        """#17: a sub-grid at full per-cell resolution, with ABSOLUTE row/col labels so the
+        """A sub-grid at full per-cell resolution, with ABSOLUTE row/col labels so the
         coordinates match the full grid (and the diff coords). Clamped."""
         N, W = len(grid), len(grid[0]) if grid else 0
         r0, r1 = max(0, min(r0, N - 1)), max(0, min(r1, N - 1))
@@ -621,7 +744,9 @@ class GameWorkspace:
                 return None
             grid_hash = hashlib.sha256(np.asarray(grid, dtype=np.int16).tobytes()).hexdigest()
             expected_hash = start["grid_sha256"] if offset == 0 else expected[offset - 1]
-            if grid_hash != expected_hash:
+            if grid_hash != expected_hash and not (
+                offset > 0 and self._plan_step_matches_claimed_cells(artifact, offset - 1, grid)
+            ):
                 return (
                     f"Validated plan paused: observed frame diverged after {offset}/{plan_length} "
                     "planned action(s); inspect the new evidence and re-plan."
@@ -649,6 +774,36 @@ class GameWorkspace:
             )
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             return None
+
+    def _plan_step_matches_claimed_cells(self, artifact: dict, step: int, grid) -> bool:
+        """UNKNOWN-aware fallback for a planned step whose full-grid hash did not match.
+
+        render() may leave cells unclaimed (UNKNOWN = -1). Such a predicted grid can never hash
+        equal to an observation, so plan.py also stores the predicted grids themselves; the
+        observation matches when every cell the model CLAIMED is equal. Nothing else is ignored:
+        a shape difference, any claimed-cell difference, a missing/unreadable side file, or a
+        side file that does not belong to this artifact all count as a divergence."""
+        name = artifact.get("expected_grids_file")
+        if not isinstance(name, str) or not name:
+            return False
+        try:
+            path = self._resolve(name)
+            # the side file is written inside the sandbox; never inflate an implausibly large one
+            with zipfile.ZipFile(path) as archive:
+                if archive.getinfo(f"step_{int(step)}.npy").file_size > 1_000_000:
+                    return False
+            with np.load(path, allow_pickle=False) as data:
+                predicted = np.asarray(data[f"step_{int(step)}"], dtype=np.int16)
+        except Exception:  # noqa: BLE001 - any unreadable side file means "cannot confirm"
+            return False
+        expected = artifact.get("expected_grid_sha256") or []
+        if hashlib.sha256(predicted.tobytes()).hexdigest() != expected[step]:
+            return False   # stale side file from another plan
+        observed = np.asarray(grid, dtype=np.int16)
+        claimed = predicted != -1
+        if predicted.shape != observed.shape or not claimed.any():
+            return False
+        return bool(np.array_equal(predicted[claimed], observed[claimed]))
 
     def edit_file(self, path: str, old: str, new: str) -> str:
         """Exact string replace (like Claude-Code Edit / Gemini-CLI replace). `old` must
@@ -751,7 +906,7 @@ class GameWorkspace:
         ld = self.dir / f"level_{level}"
         cur_grid = (ld / f"turn_{turn_in_level:03d}.txt")
         diffs = sorted(ld.glob(f"diff_*_{turn_in_level:03d}.txt"))
-        # exactly ONE image: the current frame (base64), for the #5 inline-prompt thumbnail.
+        # exactly ONE image: the current frame (base64), for the inline-prompt thumbnail.
         images = {}
         cur_png = ld / f"turn_{turn_in_level:03d}.png"
         if cur_png.exists():

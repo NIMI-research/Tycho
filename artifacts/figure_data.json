@@ -1,207 +1,589 @@
 {
+  "accounting": {
+    "budget_sensitivity": "Each value is the [low, high] range under retained-trajectory accounting.",
+    "cost": "List-price cost of the model calls that produced the steps kept in the final trajectory; calls discarded by an interruption are excluded.",
+    "cost_basis": "retained_trajectory",
+    "estimates": "estimated_list_cost_usd_is_exact false: builder spend on replayed steps was not recorded; the value is an estimate within the lower and upper figure.",
+    "logged_token_usage": "Token sums over the per-step call logs. They do not include the calls of steps replayed after a resume."
+  },
   "budget_sensitivity": {
     "GPT-5.6 Sol (selected orchestrator)": [
       {
         "cap_usd_per_game": 100.0,
-        "levels_completed": 142,
-        "mean_realized_cost_usd": 82.84343422000002,
-        "mean_rhae": 67.9867475537713,
-        "model_calls": 16061,
-        "total_actions": 4534
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          135,
+          135
+        ],
+        "mean_realized_cost_usd": [
+          85.4676,
+          85.4676
+        ],
+        "mean_rhae": [
+          65.34,
+          65.34
+        ],
+        "total_actions": [
+          4144,
+          4144
+        ]
       },
       {
         "cap_usd_per_game": 250.0,
-        "levels_completed": 169,
-        "mean_realized_cost_usd": 134.97007365000005,
-        "mean_rhae": 89.74805194805195,
-        "model_calls": 22587,
-        "total_actions": 6339
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          164,
+          164
+        ],
+        "mean_realized_cost_usd": [
+          142.0122,
+          142.0122
+        ],
+        "mean_rhae": [
+          85.3153,
+          85.3153
+        ],
+        "total_actions": [
+          6074,
+          6074
+        ]
       },
       {
         "cap_usd_per_game": 500.0,
-        "levels_completed": 180,
-        "mean_realized_cost_usd": 168.85926442000007,
-        "mean_rhae": 97.47532467532467,
-        "model_calls": 25875,
-        "total_actions": 7447
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          180,
+          180
+        ],
+        "mean_realized_cost_usd": [
+          184.5873,
+          184.5873
+        ],
+        "mean_rhae": [
+          97.4753,
+          97.4753
+        ],
+        "total_actions": [
+          7438,
+          7438
+        ]
       },
       {
         "cap_usd_per_game": 750.0,
-        "levels_completed": 183,
-        "mean_realized_cost_usd": 178.99748241,
-        "mean_rhae": 100.0,
-        "model_calls": 26505,
-        "total_actions": 7766
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          183,
+          183
+        ],
+        "mean_realized_cost_usd": [
+          195.1784,
+          195.1784
+        ],
+        "mean_rhae": [
+          100.0,
+          100.0
+        ],
+        "total_actions": [
+          7766,
+          7766
+        ]
       }
     ],
     "No world model": [
       {
         "cap_usd_per_game": 100.0,
-        "levels_completed": 135,
-        "mean_realized_cost_usd": 79.49066748999999,
-        "mean_rhae": 65.63928469725934,
-        "model_calls": 12140,
-        "total_actions": 6354
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          134,
+          134
+        ],
+        "mean_realized_cost_usd": [
+          80.1658,
+          80.1658
+        ],
+        "mean_rhae": [
+          64.8393,
+          64.8393
+        ],
+        "total_actions": [
+          6266,
+          6266
+        ]
       },
       {
         "cap_usd_per_game": 250.0,
-        "levels_completed": 153,
-        "mean_realized_cost_usd": 140.01536903000002,
-        "mean_rhae": 77.8717626503949,
-        "model_calls": 17759,
-        "total_actions": 9711
+        "games_with_open_cut": [
+          "dc22"
+        ],
+        "games_with_open_score": [],
+        "levels_completed": [
+          153,
+          153
+        ],
+        "mean_realized_cost_usd": [
+          149.052,
+          149.0707
+        ],
+        "mean_rhae": [
+          77.8718,
+          77.8718
+        ],
+        "total_actions": [
+          9262,
+          9661
+        ]
       },
       {
         "cap_usd_per_game": 500.0,
-        "levels_completed": 157,
-        "mean_realized_cost_usd": 193.93436610000003,
-        "mean_rhae": 79.0730180552312,
-        "model_calls": 20766,
-        "total_actions": 11751
+        "games_with_open_cut": [
+          "lf52"
+        ],
+        "games_with_open_score": [],
+        "levels_completed": [
+          157,
+          157
+        ],
+        "mean_realized_cost_usd": [
+          196.1165,
+          196.7347
+        ],
+        "mean_rhae": [
+          79.073,
+          79.073
+        ],
+        "total_actions": [
+          11119,
+          11327
+        ]
       },
       {
         "cap_usd_per_game": 750.0,
-        "levels_completed": 157,
-        "mean_realized_cost_usd": 226.32524146,
-        "mean_rhae": 79.0730180552312,
-        "model_calls": 22856,
-        "total_actions": 12997
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          157,
+          157
+        ],
+        "mean_realized_cost_usd": [
+          227.8624,
+          227.8624
+        ],
+        "mean_rhae": [
+          79.073,
+          79.073
+        ],
+        "total_actions": [
+          12504,
+          12504
+        ]
       }
     ],
     "Opus 5 (selected orchestrator)": [
       {
         "cap_usd_per_game": 100.0,
-        "levels_completed": 163,
-        "mean_realized_cost_usd": 70.55539981999999,
-        "mean_rhae": 85.0940836940837,
-        "model_calls": 11931,
-        "total_actions": 5351
+        "games_with_open_cut": [
+          "ka59"
+        ],
+        "games_with_open_score": [
+          "ka59"
+        ],
+        "levels_completed": [
+          147,
+          153
+        ],
+        "mean_realized_cost_usd": [
+          80.0311,
+          80.1278
+        ],
+        "mean_rhae": [
+          75.0528,
+          78.0528
+        ],
+        "total_actions": [
+          4561,
+          4770
+        ]
       },
       {
         "cap_usd_per_game": 250.0,
-        "levels_completed": 181,
-        "mean_realized_cost_usd": 93.87478400999998,
-        "mean_rhae": 98.61818181818182,
-        "model_calls": 14866,
-        "total_actions": 6523
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          180,
+          180
+        ],
+        "mean_realized_cost_usd": [
+          115.7388,
+          115.7388
+        ],
+        "mean_rhae": [
+          97.8182,
+          97.8182
+        ],
+        "total_actions": [
+          6417,
+          6417
+        ]
       },
       {
         "cap_usd_per_game": 500.0,
-        "levels_completed": 183,
-        "mean_realized_cost_usd": 95.45996081999998,
-        "mean_rhae": 100.0,
-        "model_calls": 15103,
-        "total_actions": 6641
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          183,
+          183
+        ],
+        "mean_realized_cost_usd": [
+          119.4417,
+          119.4417
+        ],
+        "mean_rhae": [
+          100.0,
+          100.0
+        ],
+        "total_actions": [
+          6641,
+          6641
+        ]
       },
       {
         "cap_usd_per_game": 750.0,
-        "levels_completed": 183,
-        "mean_realized_cost_usd": 95.45996081999998,
-        "mean_rhae": 100.0,
-        "model_calls": 15103,
-        "total_actions": 6641
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          183,
+          183
+        ],
+        "mean_realized_cost_usd": [
+          119.4417,
+          119.4417
+        ],
+        "mean_rhae": [
+          100.0,
+          100.0
+        ],
+        "total_actions": [
+          6641,
+          6641
+        ]
       }
     ],
     "Orchestrator": [
       {
         "cap_usd_per_game": 100.0,
-        "levels_completed": 142,
-        "mean_realized_cost_usd": 82.64712995,
-        "mean_rhae": 69.35186572830659,
-        "model_calls": 12998,
-        "total_actions": 5738
+        "games_with_open_cut": [
+          "bp35",
+          "dc22"
+        ],
+        "games_with_open_score": [
+          "dc22"
+        ],
+        "levels_completed": [
+          133,
+          137
+        ],
+        "mean_realized_cost_usd": [
+          82.8306,
+          91.6925
+        ],
+        "mean_rhae": [
+          65.865,
+          67.7698
+        ],
+        "total_actions": [
+          5080,
+          5368
+        ]
       },
       {
         "cap_usd_per_game": 250.0,
-        "levels_completed": 163,
-        "mean_realized_cost_usd": 145.02183866999997,
-        "mean_rhae": 86.5736056422004,
-        "model_calls": 19353,
-        "total_actions": 8354
+        "games_with_open_cut": [
+          "bp35",
+          "dc22"
+        ],
+        "games_with_open_score": [
+          "bp35"
+        ],
+        "levels_completed": [
+          157,
+          161
+        ],
+        "mean_realized_cost_usd": [
+          147.2361,
+          147.4548
+        ],
+        "mean_rhae": [
+          84.0391,
+          85.0079
+        ],
+        "total_actions": [
+          7487,
+          7859
+        ]
       },
       {
         "cap_usd_per_game": 500.0,
-        "levels_completed": 164,
-        "mean_realized_cost_usd": 193.70528868000002,
-        "mean_rhae": 87.11270555292194,
-        "model_calls": 22140,
-        "total_actions": 9524
+        "games_with_open_cut": [
+          "bp35",
+          "dc22"
+        ],
+        "games_with_open_score": [
+          "bp35"
+        ],
+        "levels_completed": [
+          163,
+          164
+        ],
+        "mean_realized_cost_usd": [
+          194.5494,
+          195.8173
+        ],
+        "mean_rhae": [
+          86.4994,
+          87.1127
+        ],
+        "total_actions": [
+          8660,
+          9076
+        ]
       },
       {
         "cap_usd_per_game": 750.0,
-        "levels_completed": 166,
-        "mean_realized_cost_usd": 231.22747370000008,
-        "mean_rhae": 88.49466339696033,
-        "model_calls": 24054,
-        "total_actions": 10354
+        "games_with_open_cut": [
+          "bp35",
+          "dc22"
+        ],
+        "games_with_open_score": [],
+        "levels_completed": [
+          166,
+          166
+        ],
+        "mean_realized_cost_usd": [
+          232.6892,
+          232.8548
+        ],
+        "mean_rhae": [
+          88.4947,
+          88.4947
+        ],
+        "total_actions": [
+          9695,
+          10062
+        ]
       }
     ],
     "Single": [
       {
         "cap_usd_per_game": 100.0,
-        "levels_completed": 128,
-        "mean_realized_cost_usd": 86.18304779000002,
-        "mean_rhae": 62.126457589922374,
-        "model_calls": 11618,
-        "total_actions": 5399
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          128,
+          128
+        ],
+        "mean_realized_cost_usd": [
+          86.3357,
+          86.3357
+        ],
+        "mean_rhae": [
+          62.1265,
+          62.1265
+        ],
+        "total_actions": [
+          5331,
+          5331
+        ]
       },
       {
         "cap_usd_per_game": 250.0,
-        "levels_completed": 153,
-        "mean_realized_cost_usd": 156.37587778,
-        "mean_rhae": 77.96445345867116,
-        "model_calls": 17792,
-        "total_actions": 8235
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          153,
+          153
+        ],
+        "mean_realized_cost_usd": [
+          157.1794,
+          157.1794
+        ],
+        "mean_rhae": [
+          77.9645,
+          77.9645
+        ],
+        "total_actions": [
+          8201,
+          8201
+        ]
       },
       {
         "cap_usd_per_game": 500.0,
-        "levels_completed": 158,
-        "mean_realized_cost_usd": 234.18733773999998,
-        "mean_rhae": 81.79697008345788,
-        "model_calls": 22502,
-        "total_actions": 10456
+        "games_with_open_cut": [
+          "lf52"
+        ],
+        "games_with_open_score": [],
+        "levels_completed": [
+          158,
+          158
+        ],
+        "mean_realized_cost_usd": [
+          241.7841,
+          241.9003
+        ],
+        "mean_rhae": [
+          81.797,
+          81.797
+        ],
+        "total_actions": [
+          9874,
+          10265
+        ]
       },
       {
         "cap_usd_per_game": 750.0,
-        "levels_completed": 162,
-        "mean_realized_cost_usd": 290.69731731999997,
-        "mean_rhae": 85.35694600722007,
-        "model_calls": 25640,
-        "total_actions": 11576
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          162,
+          162
+        ],
+        "mean_realized_cost_usd": [
+          292.4426,
+          292.4426
+        ],
+        "mean_rhae": [
+          85.3569,
+          85.3569
+        ],
+        "total_actions": [
+          11236,
+          11236
+        ]
       }
     ],
     "Trigger": [
       {
         "cap_usd_per_game": 100.0,
-        "levels_completed": 100,
-        "mean_realized_cost_usd": 97.59048103,
-        "mean_rhae": 42.28915554472067,
-        "model_calls": 18487,
-        "total_actions": 3729
+        "games_with_open_cut": [
+          "cn04",
+          "ls20",
+          "s5i5",
+          "sb26",
+          "sc25"
+        ],
+        "games_with_open_score": [
+          "cn04",
+          "ls20",
+          "sb26",
+          "sc25"
+        ],
+        "levels_completed": [
+          94,
+          100
+        ],
+        "mean_realized_cost_usd": [
+          104.4168,
+          113.3961
+        ],
+        "mean_rhae": [
+          38.9483,
+          42.2892
+        ],
+        "total_actions": [
+          3358,
+          3695
+        ]
       },
       {
         "cap_usd_per_game": 250.0,
-        "levels_completed": 147,
-        "mean_realized_cost_usd": 190.97745026999996,
-        "mean_rhae": 71.13998260753924,
-        "model_calls": 31610,
-        "total_actions": 6879
+        "games_with_open_cut": [
+          "cn04",
+          "ka59",
+          "ls20",
+          "s5i5",
+          "sc25",
+          "sk48",
+          "wa30"
+        ],
+        "games_with_open_score": [
+          "cn04",
+          "s5i5",
+          "sc25",
+          "sk48",
+          "wa30"
+        ],
+        "levels_completed": [
+          131,
+          143
+        ],
+        "mean_realized_cost_usd": [
+          202.6663,
+          222.564
+        ],
+        "mean_rhae": [
+          61.8058,
+          67.6193
+        ],
+        "total_actions": [
+          5612,
+          6664
+        ]
       },
       {
         "cap_usd_per_game": 500.0,
-        "levels_completed": 160,
-        "mean_realized_cost_usd": 281.5920179,
-        "mean_rhae": 82.04008363622782,
-        "model_calls": 41271,
-        "total_actions": 8690
+        "games_with_open_cut": [
+          "ka59",
+          "ls20",
+          "s5i5",
+          "sk48",
+          "su15",
+          "wa30"
+        ],
+        "games_with_open_score": [
+          "sk48",
+          "wa30"
+        ],
+        "levels_completed": [
+          152,
+          159
+        ],
+        "mean_realized_cost_usd": [
+          299.6361,
+          317.0477
+        ],
+        "mean_rhae": [
+          76.3875,
+          81.0401
+        ],
+        "total_actions": [
+          8058,
+          8575
+        ]
       },
       {
         "cap_usd_per_game": 750.0,
-        "levels_completed": 162,
-        "mean_realized_cost_usd": 321.00659971,
-        "mean_rhae": 83.0689318343286,
-        "model_calls": 44391,
-        "total_actions": 9442
+        "games_with_open_cut": [],
+        "games_with_open_score": [],
+        "levels_completed": [
+          162,
+          162
+        ],
+        "mean_realized_cost_usd": [
+          344.7381,
+          372.2176
+        ],
+        "mean_rhae": [
+          83.0689,
+          83.0689
+        ],
+        "total_actions": [
+          9442,
+          9442
+        ]
       }
     ]
   },
@@ -461,8 +843,7 @@
   },
   "runs": {
     "GPT-5.6 Sol (selected orchestrator)": {
-      "cache_read": 949003893,
-      "cache_write": 512477203,
+      "cost_basis": "retained_trajectory",
       "efficiency": {
         "baseline_action_ratio": 2.2064,
         "baseline_actions": 17135,
@@ -475,40 +856,42 @@
         "total_actions": 7766,
         "unfinished_tail_actions": 0
       },
-      "estimated_list_cost_usd": 4474.94,
+      "estimated_list_cost_usd": 4879.46,
       "estimated_list_cost_usd_by_game": {
         "ar25": 85.09,
-        "bp35": 297.88,
+        "bp35": 397.27,
         "cd82": 34.58,
         "cn04": 117.84,
         "dc22": 649.26,
         "ft09": 31.99,
         "g50t": 114.46,
         "ka59": 172.0,
-        "lf52": 604.89,
+        "lf52": 616.29,
         "lp85": 52.77,
         "ls20": 264.77,
-        "m0r0": 73.16,
-        "r11l": 41.28,
+        "m0r0": 100.08,
+        "r11l": 46.68,
         "re86": 229.21,
-        "s5i5": 124.45,
+        "s5i5": 128.0,
         "sb26": 41.43,
         "sc25": 111.84,
         "sk48": 333.04,
-        "sp80": 190.85,
-        "su15": 76.22,
-        "tn36": 148.81,
-        "tr87": 70.1,
+        "sp80": 335.57,
+        "su15": 97.18,
+        "tn36": 192.08,
+        "tr87": 85.17,
         "tu93": 74.38,
         "vc33": 81.97,
-        "wa30": 452.66
+        "wa30": 486.52
       },
-      "estimated_list_cost_usd_game_q1": 73.16,
-      "estimated_list_cost_usd_game_q3": 229.21,
+      "estimated_list_cost_usd_game_q1": 81.97,
+      "estimated_list_cost_usd_game_q3": 264.77,
+      "estimated_list_cost_usd_is_exact": true,
+      "estimated_list_cost_usd_lower": 4879.46,
       "estimated_list_cost_usd_median_game": 114.46,
-      "estimated_list_cost_usd_per_game": 179.0,
-      "estimated_list_cost_usd_without_cache": 8104.86,
-      "estimated_prompt_cache_savings_pct": 44.79,
+      "estimated_list_cost_usd_per_game": 195.18,
+      "estimated_list_cost_usd_upper": 4879.46,
+      "games_with_estimated_cost": [],
       "human_match_or_beat_rate": 98.5294,
       "human_midrank_mean": 98.4715,
       "human_pooled_midrank": 98.5294,
@@ -522,19 +905,22 @@
       },
       "inference_budget_capped_games": [],
       "levels_completed": 183,
+      "logged_token_usage": {
+        "cache_read": 949003893,
+        "cache_write": 512477203,
+        "tokens_in": 69772765,
+        "tokens_out": 14952959
+      },
       "mean_rhae": 100.0,
       "midrank_ci_high": 100.0,
       "midrank_ci_low": 95.8442,
       "model": "gpt-5.6-sol",
-      "model_calls": 26505,
+      "model_calls": 29058,
       "scorecard_url": "https://arcprize.org/scorecards/18d94e34-fee4-4fa9-9433-b6ab76c55554",
-      "tokens_in": 69772765,
-      "tokens_out": 14952959,
       "total_actions": 7766
     },
     "No world model": {
-      "cache_read": 4067522738,
-      "cache_write": 125045094,
+      "cost_basis": "retained_trajectory",
       "efficiency": {
         "baseline_action_ratio": 1.4345,
         "baseline_actions": 12705,
@@ -547,40 +933,42 @@
         "total_actions": 12997,
         "unfinished_tail_actions": 4140
       },
-      "estimated_list_cost_usd": 5658.13,
+      "estimated_list_cost_usd": 6110.67,
       "estimated_list_cost_usd_by_game": {
-        "ar25": 78.03,
+        "ar25": 82.82,
         "bp35": 410.83,
         "cd82": 42.38,
         "cn04": 219.52,
-        "dc22": 752.19,
+        "dc22": 965.61,
         "ft09": 21.23,
         "g50t": 343.52,
         "ka59": 348.53,
-        "lf52": 750.2,
+        "lf52": 944.06,
         "lp85": 40.18,
         "ls20": 246.69,
         "m0r0": 52.84,
         "r11l": 80.32,
-        "re86": 190.62,
+        "re86": 199.61,
         "s5i5": 155.75,
         "sb26": 21.67,
         "sc25": 50.74,
-        "sk48": 105.68,
+        "sk48": 112.39,
         "sp80": 561.57,
         "su15": 83.21,
         "tn36": 142.7,
         "tr87": 48.01,
-        "tu93": 88.86,
+        "tu93": 108.32,
         "vc33": 72.63,
-        "wa30": 750.23
+        "wa30": 755.55
       },
       "estimated_list_cost_usd_game_q1": 52.84,
       "estimated_list_cost_usd_game_q3": 343.52,
-      "estimated_list_cost_usd_median_game": 105.68,
-      "estimated_list_cost_usd_per_game": 226.33,
-      "estimated_list_cost_usd_without_cache": 23805.68,
-      "estimated_prompt_cache_savings_pct": 76.23,
+      "estimated_list_cost_usd_is_exact": true,
+      "estimated_list_cost_usd_lower": 6110.67,
+      "estimated_list_cost_usd_median_game": 112.39,
+      "estimated_list_cost_usd_per_game": 244.43,
+      "estimated_list_cost_usd_upper": 6110.67,
+      "games_with_estimated_cost": [],
       "human_match_or_beat_rate": 81.1765,
       "human_midrank_mean": 79.857,
       "human_pooled_midrank": 81.1765,
@@ -600,19 +988,22 @@
         "wa30"
       ],
       "levels_completed": 157,
+      "logged_token_usage": {
+        "cache_read": 4067522738,
+        "cache_write": 125045094,
+        "tokens_in": 404486616,
+        "tokens_out": 32816190
+      },
       "mean_rhae": 79.0730180552312,
       "midrank_ci_high": 90.7334,
       "midrank_ci_low": 67.413,
       "model": "claude-opus-4-8",
-      "model_calls": 22856,
+      "model_calls": 24482,
       "scorecard_url": "https://arcprize.org/scorecards/30bdf730-7aaf-49db-aae4-937df15bc5da",
-      "tokens_in": 404486616,
-      "tokens_out": 32816190,
       "total_actions": 12997
     },
     "Opus 5 (selected orchestrator)": {
-      "cache_read": 947433620,
-      "cache_write": 50747962,
+      "cost_basis": "retained_trajectory",
       "efficiency": {
         "baseline_action_ratio": 2.5802,
         "baseline_actions": 17135,
@@ -655,10 +1046,12 @@
       },
       "estimated_list_cost_usd_game_q1": 53.4,
       "estimated_list_cost_usd_game_q3": 149.34,
+      "estimated_list_cost_usd_is_exact": true,
+      "estimated_list_cost_usd_lower": 2986.04,
       "estimated_list_cost_usd_median_game": 97.04,
       "estimated_list_cost_usd_per_game": 119.44,
-      "estimated_list_cost_usd_without_cache": 7186.06,
-      "estimated_prompt_cache_savings_pct": 58.45,
+      "estimated_list_cost_usd_upper": 2986.04,
+      "games_with_estimated_cost": [],
       "human_match_or_beat_rate": 100.0,
       "human_midrank_mean": 100.0,
       "human_pooled_midrank": 100.0,
@@ -672,19 +1065,22 @@
       },
       "inference_budget_capped_games": [],
       "levels_completed": 183,
+      "logged_token_usage": {
+        "cache_read": 947433620,
+        "cache_write": 50747962,
+        "tokens_in": 321864558,
+        "tokens_out": 23433077
+      },
       "mean_rhae": 100.0,
       "midrank_ci_high": 100.0,
       "midrank_ci_low": 100.0,
       "model": "claude-opus-5",
-      "model_calls": 15103,
+      "model_calls": 18719,
       "scorecard_url": "https://arcprize.org/scorecards/08b98aa0-5df0-42c0-b501-856f553a21e9",
-      "tokens_in": 321864558,
-      "tokens_out": 23433077,
       "total_actions": 6641
     },
     "Orchestrator": {
-      "cache_read": 3286259730,
-      "cache_write": 207312042,
+      "cost_basis": "retained_trajectory",
       "efficiency": {
         "baseline_action_ratio": 1.6702,
         "baseline_actions": 14217,
@@ -697,13 +1093,13 @@
         "total_actions": 10354,
         "unfinished_tail_actions": 1842
       },
-      "estimated_list_cost_usd": 5780.69,
+      "estimated_list_cost_usd": 6506.84,
       "estimated_list_cost_usd_by_game": {
         "ar25": 62.26,
-        "bp35": 757.55,
+        "bp35": 1157.12,
         "cd82": 38.03,
-        "cn04": 205.03,
-        "dc22": 738.28,
+        "cn04": 223.14,
+        "dc22": 1041.61,
         "ft09": 38.16,
         "g50t": 188.19,
         "ka59": 464.05,
@@ -722,15 +1118,22 @@
         "tn36": 81.26,
         "tr87": 51.67,
         "tu93": 106.69,
-        "vc33": 50.39,
+        "vc33": 55.52,
         "wa30": 705.27
       },
       "estimated_list_cost_usd_game_q1": 56.92,
       "estimated_list_cost_usd_game_q3": 241.46,
+      "estimated_list_cost_usd_is_exact": false,
+      "estimated_list_cost_usd_lower": 6243.74,
       "estimated_list_cost_usd_median_game": 169.43,
-      "estimated_list_cost_usd_per_game": 231.23,
-      "estimated_list_cost_usd_without_cache": 20309.72,
-      "estimated_prompt_cache_savings_pct": 71.54,
+      "estimated_list_cost_usd_per_game": 260.27,
+      "estimated_list_cost_usd_upper": 6634.47,
+      "games_with_estimated_cost": [
+        "bp35",
+        "cn04",
+        "dc22",
+        "vc33"
+      ],
       "human_match_or_beat_rate": 87.0588,
       "human_midrank_mean": 86.1401,
       "human_pooled_midrank": 87.0588,
@@ -749,19 +1152,22 @@
         "lf52"
       ],
       "levels_completed": 166,
+      "logged_token_usage": {
+        "cache_read": 3286259730,
+        "cache_write": 207312042,
+        "tokens_in": 389576053,
+        "tokens_out": 35759058
+      },
       "mean_rhae": 88.49466339696033,
       "midrank_ci_high": 95.7246,
       "midrank_ci_low": 74.2037,
       "model": "claude-opus-4-8",
-      "model_calls": 24054,
+      "model_calls": 26870,
       "scorecard_url": "https://arcprize.org/scorecards/5477a5f0-efe9-43ae-83c1-cda8426c318c",
-      "tokens_in": 389576053,
-      "tokens_out": 35759058,
       "total_actions": 10354
     },
     "Single": {
-      "cache_read": 4936010346,
-      "cache_write": 155021412,
+      "cost_basis": "retained_trajectory",
       "efficiency": {
         "baseline_action_ratio": 1.5442,
         "baseline_actions": 14165,
@@ -774,7 +1180,7 @@
         "total_actions": 11576,
         "unfinished_tail_actions": 2403
       },
-      "estimated_list_cost_usd": 7267.43,
+      "estimated_list_cost_usd": 7661.36,
       "estimated_list_cost_usd_by_game": {
         "ar25": 59.13,
         "bp35": 255.19,
@@ -784,7 +1190,7 @@
         "ft09": 41.63,
         "g50t": 280.42,
         "ka59": 760.25,
-        "lf52": 725.79,
+        "lf52": 1075.49,
         "lp85": 46.64,
         "ls20": 405.97,
         "m0r0": 70.9,
@@ -798,16 +1204,18 @@
         "su15": 750.36,
         "tn36": 100.75,
         "tr87": 62.02,
-        "tu93": 151.09,
+        "tu93": 171.21,
         "vc33": 100.05,
-        "wa30": 753.45
+        "wa30": 777.57
       },
       "estimated_list_cost_usd_game_q1": 70.9,
       "estimated_list_cost_usd_game_q3": 504.66,
-      "estimated_list_cost_usd_median_game": 151.09,
-      "estimated_list_cost_usd_per_game": 290.7,
-      "estimated_list_cost_usd_without_cache": 29285.7,
-      "estimated_prompt_cache_savings_pct": 75.18,
+      "estimated_list_cost_usd_is_exact": true,
+      "estimated_list_cost_usd_lower": 7661.36,
+      "estimated_list_cost_usd_median_game": 165.52,
+      "estimated_list_cost_usd_per_game": 306.45,
+      "estimated_list_cost_usd_upper": 7661.36,
+      "games_with_estimated_cost": [],
       "human_match_or_beat_rate": 84.1176,
       "human_midrank_mean": 83.2335,
       "human_pooled_midrank": 84.1176,
@@ -828,19 +1236,22 @@
         "wa30"
       ],
       "levels_completed": 162,
+      "logged_token_usage": {
+        "cache_read": 4936010346,
+        "cache_write": 155021412,
+        "tokens_in": 594469097,
+        "tokens_out": 34327938
+      },
       "mean_rhae": 85.35694600722007,
       "midrank_ci_high": 92.0627,
       "midrank_ci_low": 72.8884,
       "model": "claude-opus-4-8",
-      "model_calls": 25640,
+      "model_calls": 26723,
       "scorecard_url": "https://arcprize.org/scorecards/3732640f-0e6c-44d4-8e2c-bae7c6476fad",
-      "tokens_in": 594469097,
-      "tokens_out": 34327938,
       "total_actions": 11576
     },
     "Trigger": {
-      "cache_read": 3610125008,
-      "cache_write": 255115383,
+      "cost_basis": "retained_trajectory",
       "efficiency": {
         "baseline_action_ratio": 1.7473,
         "baseline_actions": 14120,
@@ -853,40 +1264,53 @@
         "total_actions": 9442,
         "unfinished_tail_actions": 1361
       },
-      "estimated_list_cost_usd": 8025.16,
+      "estimated_list_cost_usd": 9023.65,
       "estimated_list_cost_usd_by_game": {
         "ar25": 121.13,
         "bp35": 433.21,
         "cd82": 102.46,
-        "cn04": 188.33,
+        "cn04": 431.12,
         "dc22": 718.76,
         "ft09": 60.06,
         "g50t": 329.07,
-        "ka59": 475.29,
+        "ka59": 589.65,
         "lf52": 701.54,
         "lp85": 100.62,
-        "ls20": 638.56,
+        "ls20": 648.57,
         "m0r0": 86.93,
         "r11l": 114.11,
         "re86": 663.67,
-        "s5i5": 629.83,
-        "sb26": 78.02,
-        "sc25": 421.45,
-        "sk48": 281.21,
+        "s5i5": 706.95,
+        "sb26": 95.14,
+        "sc25": 459.44,
+        "sk48": 495.52,
         "sp80": 179.94,
-        "su15": 647.94,
+        "su15": 704.06,
         "tn36": 321.43,
-        "tr87": 84.75,
+        "tr87": 94.99,
         "tu93": 212.43,
         "vc33": 170.57,
-        "wa30": 263.88
+        "wa30": 482.3
       },
       "estimated_list_cost_usd_game_q1": 114.11,
-      "estimated_list_cost_usd_game_q3": 475.29,
-      "estimated_list_cost_usd_median_game": 263.88,
-      "estimated_list_cost_usd_per_game": 321.01,
-      "estimated_list_cost_usd_without_cache": 23951.83,
-      "estimated_prompt_cache_savings_pct": 66.49,
+      "estimated_list_cost_usd_game_q3": 589.65,
+      "estimated_list_cost_usd_is_exact": false,
+      "estimated_list_cost_usd_lower": 8618.45,
+      "estimated_list_cost_usd_median_game": 329.07,
+      "estimated_list_cost_usd_per_game": 360.95,
+      "estimated_list_cost_usd_upper": 9305.44,
+      "games_with_estimated_cost": [
+        "cn04",
+        "ka59",
+        "ls20",
+        "s5i5",
+        "sb26",
+        "sc25",
+        "sk48",
+        "su15",
+        "tr87",
+        "wa30"
+      ],
       "human_match_or_beat_rate": 83.2353,
       "human_midrank_mean": 81.9676,
       "human_pooled_midrank": 83.0882,
@@ -902,14 +1326,18 @@
       },
       "inference_budget_capped_games": [],
       "levels_completed": 162,
+      "logged_token_usage": {
+        "cache_read": 3610125008,
+        "cache_write": 255115383,
+        "tokens_in": 609441784,
+        "tokens_out": 63136897
+      },
       "mean_rhae": 83.0689318343286,
       "midrank_ci_high": 91.5555,
       "midrank_ci_low": 70.9961,
       "model": "claude-opus-4-8",
-      "model_calls": 44391,
+      "model_calls": 50321,
       "scorecard_url": "https://arcprize.org/scorecards/f31be13c-411d-4c32-a6c3-99c0a9c1bdbc",
-      "tokens_in": 609441784,
-      "tokens_out": 63136897,
       "total_actions": 9442
     }
   }

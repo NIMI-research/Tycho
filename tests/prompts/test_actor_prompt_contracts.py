@@ -28,17 +28,35 @@ def _check_common() -> dict[str, bool]:
     texts = {mode: _render(mode) for mode in ("single", "orch", "trigger", "none")}
     return {
         "all_modes_state_action_economics": all(
-            "Tool calls are free for scoring; take_action commits one environment control" in text
-            and "Every take_action call, including RESET, spends one scored environment action" in text
+            "Use `commit_actions` for every environment decision" in text
+            and "Workspace and cognitive tool calls spend no environment action" in text
+            # The scorer charges a level's actions in proportion to its level index and never
+            # charges exploration on a level that is not completed, so run time is the scarce
+            # resource. The contract must say that rather than implying actions are the budget.
+            and "run time, and run time — not the action count — is what limits" in text
+            and "a level's actions are charged in proportion to that level's number" in text
+            and "Each executed commit item, including RESET, spends one scored environment action" in text
+            and "one compact sequence result only when the sequence finishes or stops" in text
             for text in texts.values()
         ),
         "all_modes_separate_reset_control_from_game_actions": all(
             "RESET is always available to restart the current level/attempt" in text
             and "it is an API recovery control, not a learned game mechanic" in text
             and "Game-specific actions may include ACTION1-ACTION4" in text
-            and "The current turn header lists the valid take_action choices: RESET plus the frame-declared game actions" in text
+            and "The current turn header lists the valid controls: RESET plus the frame-declared game actions" in text
             and "prefer RESET over deliberately wasting actions" in text
             for text in texts.values()
+        ),
+        "all_modes_require_agent_selected_sequence_guard": all(
+            "Choose the guard deliberately" in text
+            and "`sparse` stops" in text
+            and "`none` runs open-loop" in text
+            and "RESET must be committed alone" in text
+            for text in texts.values()
+        ),
+        "world_model_modes_offer_model_guard_only_when_available": (
+            all("`world_model` stops" in texts[mode] for mode in ("single", "orch", "trigger"))
+            and "`world_model` stops" not in texts["none"]
         ),
         "all_modes_include_direction_action_prior": all(
             "ACTION1=up, ACTION2=down, ACTION3=left, ACTION4=right" in text
@@ -102,20 +120,29 @@ def _check_single() -> dict[str, bool]:
     text = _render("single")
     return {
         "single_owns_model_and_notes": (
-            "Single-mode world modeling: you own `world_model.py` and `notes/world_model.md`" in text
+            "You own `world_model.py` and `notes/world_model.md`" in text
+            and "Single-mode" not in text
         ),
         "single_no_actor_beliefs_channel": "notes/actor_beliefs.md" not in text,
-        "single_uses_model_as_decision_aid": (
-            "Use the world model as a decision aid" in text
-            and "If the model and outcome rule are credible" in text
+        "single_states_what_a_verified_model_provides": (
+            "Building the model is optional" in text
+            and "search for a complete solution offline with `python plan.py`" in text
+            and "under a `world_model` guard" in text
+            and "where your conversation is cleared and the file is not" in text
             and "act or probe to distinguish competing hypotheses" in text
+            and "decision aid" not in text
         ),
         "single_waits_for_model_feedback_before_acting": (
-            "After each `world_model.py` edit, the harness verifies dynamics and outcome separately" in text
+            "After each successful `world_model.py` edit, the harness verifies the model" in text
+            and "dynamics and outcome separately" in text
             and "Wait for that feedback before acting" in text
         ),
+        "single_states_the_automatic_planner_search": (
+            "the same feedback includes a bounded planner search from the current state" in text
+            and "run `python plan.py` yourself only for a different search (`bfs`, `subgoals`, or a custom `planner.py`)" in text
+        ),
         "single_blocks_same_batch_planner_action": (
-            "Do not combine a planner call and `take_action` in the same tool batch" in text
+            "Do not combine a planner call and `commit_actions` in the same tool batch" in text
             and "the planner result should be visible before you decide" in text
         ),
         "single_terminal_evidence_explicit": (
@@ -124,10 +151,23 @@ def _check_single() -> dict[str, bool]:
             and "terminal.txt" in text
             and "terminal.json" in text
         ),
-        "single_variants_optional_and_bounded": (
-            "Leave `observation_variants(state)` empty" in text
-            and "at most 5 full-grid alternatives" in text
-            and "ignored by planning" in text
+        "single_has_one_render_with_cell_abstention_only": (
+            "`render()` is the single predicted grid" in text
+            and "leave the unresolved cells `-1`" in text
+            and "alternative grids" in text
+            and "observation_variants" not in text
+        ),
+        "single_states_the_partial_render_contract": (
+            "`render()` may claim only the cells the `State` determines and return `-1` elsewhere" in text
+            and "Unclaimed cells are not checked by the verifier or the `world_model` guard" in text
+            and "claimed cells must be exact, and a render that claims no cell fails both" in text
+            and "sparingly" not in text
+            and "coverage high" not in text
+        ),
+        "action_cost_sentence_is_balanced_by_free_computation": (
+            "actions spent understanding an early level cost very little" in text
+            and "Computation in `run_python` and planner searches spend no environment actions." in text
+            and "Computation in `run_python` spends no environment actions." in _render("none")
         ),
         "single_cli_planner_instruction": (
             "`python plan.py astar`" in text
@@ -217,6 +257,7 @@ def _actor_user_for_variant(wm_variant: str) -> str:
         diff="",
         no_op=False,
         last_action="ACTION1",
+        completed_sequence_length=0,
         plan_hint=None,
         turn3="000",
     )
@@ -238,6 +279,7 @@ def _actor_user_no_visible_change() -> str:
         diff="no cells changed",
         no_op=True,
         last_action="ACTION1",
+        completed_sequence_length=0,
         plan_hint=None,
         turn3="003",
     )
@@ -259,6 +301,7 @@ def _actor_user_with_plan_hint() -> str:
         diff="",
         no_op=False,
         last_action="ACTION1",
+        completed_sequence_length=0,
         plan_hint=(
             "Validated plan continuation: observed trajectory matches 2/5 action(s); "
             "next action is ACTION1. Stop and re-plan on any later divergence."
@@ -293,12 +336,13 @@ def _check_actor_user_level_start() -> dict[str, bool]:
                 ld="level_7",
                 grid_text="0 0\n0 0",
                 wm_variant="single",
-                show_grid=False,
+                        show_grid=False,
                 show_diff=False,
                 vision=False,
                 diff="",
                 no_op=False,
                 last_action=None,
+                completed_sequence_length=0,
                 plan_hint=None,
                 turn3="000",
             )

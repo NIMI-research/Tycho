@@ -30,17 +30,43 @@ class TriggerDispatcher:
         # cause of the most recent should_fire()==True, so trigger_reason() can tailor the kickoff:
         # "dynamics" | outcome divergence labels from wm_signal.
         self._last_cause: str | None = None
+        # what the dynamics check found on that probe (reason, first failing level/turn, error)
+        self._last_detail: dict = {}
+        # the most recent probe result, for the per-turn trace record
+        self.last_signal: dict | None = None
+        # how often each probe status occurred; a probe that returned no verdict is not a mismatch
+        # and does not fire, so it has to be countable somewhere
+        self.probe_status_counts: dict[str, int] = {}
 
     def should_fire(self, level: int, executor) -> bool:  # noqa: ARG002 — level reserved for future per-level state
         """True iff the current world model is detectably wrong: dynamics mispredict OR outcome()
         diverges. One sandboxed subprocess records the cause for trigger_reason(). Level-start gives
         the builder a prompt after a solved level, but the per-action gate also keeps re-engaging while
-        terminal status is wrong; once outcome() is consistent it returns ok and stops firing."""
+        terminal status is wrong; once outcome() is consistent it returns ok and stops firing.
+
+        A probe without a verdict (timeout, unparsable output, sandbox error) is not evidence
+        against the model: it is counted in probe_status_counts and does not fire."""
         sig = wm_signal(executor)
-        if sig["dynamics_inaccurate"]:
+        status = str(sig.get("probe_status") or "ok")
+        self.probe_status_counts[status] = self.probe_status_counts.get(status, 0) + 1
+        fired = self._classify(sig)
+        self.last_signal = {
+            "probe_status": status,
+            "dynamics_inaccurate": bool(sig.get("dynamics_inaccurate")),
+            "outcome_divergence": sig.get("outcome_divergence"),
+            "fired": fired,
+        }
+        if sig.get("probe_error"):
+            self.last_signal["probe_error"] = sig["probe_error"]
+        return fired
+
+    def _classify(self, sig: dict) -> bool:
+        self._last_detail = {}
+        if sig.get("dynamics_inaccurate"):
             self._last_cause = "dynamics"          # dynamics first: a wrong δ/ρ undermines outcome evidence
+            self._last_detail = dict(sig.get("dynamics_detail") or {})
             return True
-        od = sig["outcome_divergence"]
+        od = sig.get("outcome_divergence")
         if od in ("level_complete_too_loose", "level_complete_too_tight",
                   "game_over_missed", "game_over_too_loose", "terminal_render", "invalid"):
             self._last_cause = f"outcome_{od}"
@@ -60,7 +86,7 @@ class TriggerDispatcher:
             return (f"[auto-trigger #{n} this level — OUTCOME] Dynamics look right, but outcome() returns "
                     f'"level_complete" on a decision frame where the level did NOT end. The planner will '
                     f"steer toward that phantom terminal. The [verify state] block shows "
-                    f"level_complete_on_nonterminal>0 and the misfiring frames — tighten outcome() so "
+                    f"\"decision-state false level_complete\" above 0.00 and the misfiring frames — tighten outcome() so "
                     f"only true level-ending states return level_complete.")
         if self._last_cause == "outcome_level_complete_too_tight":
             return (f"[auto-trigger #{n} this level — OUTCOME] Dynamics look right, but outcome() does "
@@ -70,7 +96,7 @@ class TriggerDispatcher:
         if self._last_cause == "outcome_game_over_too_loose":
             return (f"[auto-trigger #{n} this level — OUTCOME] Dynamics look right, but outcome() returns "
                     f'"game_over" on an ordinary decision frame. The [verify state] block shows '
-                    f"game_over_on_nonterminal>0 — reserve game_over for observed API GAME_OVER states.")
+                    f"\"decision-state false game_over\" above 0.00 — reserve game_over for observed API GAME_OVER states.")
         if self._last_cause == "outcome_game_over_missed":
             return (f"[auto-trigger #{n} this level — OUTCOME] Dynamics look right, but outcome() misses "
                     f'an observed API GAME_OVER transition. Mark the modeled post-fatal-action state as '
@@ -85,10 +111,47 @@ class TriggerDispatcher:
             return (f"[auto-trigger #{n} this level — OUTCOME] Dynamics look right, but outcome() raised "
                     f"or returned a value outside 'ongoing', 'level_complete', 'game_over'. Fix the "
                     f"world-model status function, then re-check verify.py.")
-        return (f"[auto-trigger #{n} this level] A committed action's outcome diverged from the "
-                f"current world_model.py prediction. Find the first graded transition the model "
-                f"simulates wrong (run python verify.py for simulation_accuracy + first divergence) and "
-                f"fix init_state/transition so simulation_accuracy climbs.")
+        return f"[auto-trigger #{n} this level] " + self._dynamics_reason()
+
+    def _dynamics_reason(self) -> str:
+        """Say what the dynamics check actually found. The check replays world_model.py over every
+        observed transition of the current attempt on ALL levels, so the failure it reports need not
+        involve the action that was just committed, and it also covers a model that raises."""
+        d = self._last_detail or {}
+        reason = d.get("reason")
+        scope = ("The harness replayed world_model.py over all observed transitions (every level, "
+                 "current attempts)")
+        if reason == "no_model":
+            err = f" ({d['error']})" if d.get("error") else ""
+            return (f"world_model.py is missing or could not be imported{err}, so there is no "
+                    "executable model to check. Write or repair it so that python verify.py runs.")
+        if reason == "model_error":
+            err = f": {d['error']}" if d.get("error") else ""
+            more = f" (+{int(d['n_errors']) - 1} more)" if int(d.get("n_errors") or 0) > 1 else ""
+            return (f"{scope} and the model raised an error{err}{more}. This is a model error, not "
+                    "necessarily a wrong prediction for the last action. Fix the error first (the "
+                    "[verify state] block lists what was raised), then re-check verify.py.")
+        if reason == "low_coverage":
+            cov = d.get("coverage")
+            cov_s = "" if cov is None else f" (prediction_coverage={float(cov):.2f})"
+            return (f"{scope}: every cell the model claims matches, but render() leaves too many "
+                    f"cells UNKNOWN to count as a prediction{cov_s}. Claim the cells the model can "
+                    "actually predict; details are in the [verify state] block.")
+        if reason == "mismatch" and d.get("level") is not None and d.get("turn") is not None:
+            act = f" (action {d['action']})" if d.get("action") else ""
+            score = ""
+            if d.get("matched") is not None and d.get("evaluated") is not None:
+                score = f" {d['matched']}/{d['evaluated']} graded transitions match."
+            return (f"{scope} and it does not reproduce them: the first failing transition is "
+                    f"level {d['level']} turn {d['turn']}{act}.{score} The check is retrospective, so "
+                    "this is not necessarily the action that was just committed. Fix "
+                    "init_state/transition/render so simulation_accuracy returns to 1.0 (the "
+                    "[verify state] block and python verify.py show the first divergence).")
+        return (f"{scope} and the check failed: either a graded transition is simulated wrong or "
+                "the model raised an error. This is not necessarily about the action that was just "
+                "committed. Find the first failing transition (run python verify.py for "
+                "simulation_accuracy + first divergence) and fix init_state/transition so "
+                "simulation_accuracy climbs.")
 
     def level_start_reason(self, level: int) -> str:
         """A WHY string for a NEW-LEVEL kickoff. The level just changed: a new level can introduce
@@ -118,7 +181,11 @@ class TriggerDispatcher:
 
     # --- resume -------------------------------------------------------------------------------
     def snapshot(self) -> dict:
-        return {"fires_this_level": {str(k): v for k, v in self._fires_this_level.items()}}
+        return {"fires_this_level": {str(k): v for k, v in self._fires_this_level.items()},
+                "probe_status_counts": dict(self.probe_status_counts)}
 
     def restore(self, s: dict) -> None:
         self._fires_this_level = {int(k): v for k, v in (s.get("fires_this_level") or {}).items()}
+        self.probe_status_counts = {
+            str(k): int(v) for k, v in (s.get("probe_status_counts") or {}).items()
+        }

@@ -57,6 +57,13 @@ def _checks() -> dict[str, bool]:
             and "opts.backend" not in src
             and "const b=(opts&&opts.backend" not in src
         ),
+        "legacy_runs_render_retained_tool_activity": (
+            "function renderRecordedTraceFallback(s)" in src
+            and "Full per-call prompts, reasoning, and responses were not recorded for this run."
+            in src
+            and "if(!calls.length) return renderRecordedTraceFallback(s);" in src
+            and "tool activity before action" in src
+        ),
     }
 
 

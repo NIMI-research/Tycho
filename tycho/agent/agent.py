@@ -1,15 +1,14 @@
 """Tycho — Freeform agent: an unconstrained file-system agent harness.
 
-The A5 redesign taken to its conclusion (docs/a5-scientist-archetype.md motivated it;
-Tycho is the tool-native realization). Instead of reassembling a structured prompt and
-parsing a tool choice each turn, Tycho runs ONE GROWING CONVERSATION per game in which the
-model freely:
+Instead of reassembling a structured prompt and parsing a tool choice each turn, Tycho runs
+ONE GROWING CONVERSATION per game in which the model freely:
   - reads the workspace (frames as hex + PNG, exact diffs, scene graphs) via base tools
     it's trained on (ls / read_file / run_python),
   - writes/revises beliefs to notes/actor_beliefs.md (notes/world_model.md in single mode);
-    this prose IS its captured reasoning — which matters because Opus 4.8 doesn't expose
-    reasoning summaries from providers that expose them, and in orch/trigger mode it is also the actor-to-builder channel,
-  - commits exactly ONE scored world action via take_action, which ends the turn.
+    this prose is its durable reasoning record, and in orch/trigger mode it is also the
+    actor-to-builder channel,
+  - emits scored controls through guarded commit_actions sequences; the harness still submits
+    one primitive control per engine callback.
 No experiment/explore/plan scaffolding — the agent decides its own scientific flow.
 
 Mechanics:
@@ -17,15 +16,15 @@ Mechanics:
   - The current frame's PNG is attached in-context each turn; older frames stay on disk,
     retrievable by tool. Hex grids older than TYCHO_GRID_KEEP turns are dropped from context
     (kept on disk + as diffs) so the 64x64 grids don't bloat the conversation.
-  - One conversation spans the whole game: take_action's RESULT is the next frame, which
-    the harness feeds in on the following choose_action — a natural append flow.
+  - One conversation spans the whole game. A committed sequence returns one aggregate result
+    after it completes or is interrupted; every primitive frame remains durable in the workspace.
 
-Env: LLM_BACKEND/LLM_MODEL, TYCHO_EFFORT (defaults LLM_EFFORT), TYCHO_MAX_TOOL_STEPS (cognitive
-tool calls per turn before a forced action; default 25), TYCHO_MAX_LLM_CALLS (whole-game
+Env: LLM_BACKEND/LLM_MODEL, TYCHO_EFFORT (defaults LLM_EFFORT), TYCHO_MAX_TOOL_STEPS (ordinary
+actor calls per turn before a soft action reminder; default 25), TYCHO_MAX_LLM_CALLS (whole-game
 ceiling; default 1100 — on hit the agent STOPS cleanly via is_done, it does NOT autopilot),
-TYCHO_MAX_INFERENCE_COST_PER_GAME / _PER_LEVEL (frozen public-list USD equivalent; 0 disables),
+TYCHO_MAX_INFERENCE_COST_PER_GAME / _PER_LEVEL (list-price cost in USD; 0 disables),
 TYCHO_GRID_KEEP (turns of grid/image kept in context; default 3),
-TYCHO_VISION (attach current-frame PNG; default on), TYCHO_MAX_TOKENS (default 16000),
+TYCHO_VISION (attach current-frame PNG; default on), TYCHO_MAX_TOKENS (default 24000),
 TYCHO_TOOL_FLAVOR (tool naming: claude|gemini|generic; default auto from the model).
 """
 
@@ -33,8 +32,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
+import logging
 import os
+import random
 import shlex
+from collections import Counter
 
 from arcengine import GameAction
 
@@ -43,13 +46,21 @@ from tycho.harness.animation_evidence import (
     analyze_frame_sequence,
     animation_signature,
     contact_sheet_png_bytes,
+    numeric_animation_summary,
+    numeric_animation_summary_text,
     selected_frame_gif_bytes,
     selected_frame_jpeg_bytes,
     selected_frame_png_bytes,
 )
 from tycho.harness.agent import ActionChoice, Agent
 from tycho.harness.actions import normalize_game_actions
-from tycho.workspace.workspace import GameWorkspace, grid_text
+from tycho.harness.frame_stack import (  # engine frame-stack rule (single source)
+    decision_frame,
+    level_was_entered,
+    terminal_frame,
+)
+from tycho.workspace import optional_channels
+from tycho.workspace.workspace import GameWorkspace, SEED_MODEL_NOTE, grid_text
 from tycho.workspace.agent_tools import tool_specs, ToolExecutor, ACTION_HINT, canonical
 from tycho.serving.llm_client import (
     LLMConfig,
@@ -57,21 +68,36 @@ from tycho.serving.llm_client import (
     is_context_limit_error,
     response_id_continuity_enabled,
 )
+from tycho.serving.public_backends import EMPTY_ASSISTANT_PLACEHOLDER
 from tycho.serving.pricing import PRICE_SCHEDULE, price_for, reply_usage, usage_cost_usd
 
 from tycho.agent.colors import COLORMAP as _COLORMAP  # shared with the builder (single source)
+
+from tycho.agent.action_commit import (
+    compact_grid_delta,
+    evaluate_sparse_prediction,
+    evaluate_world_model_prediction,
+    game_over_sequence_result_text,
+    macro_result_text,
+    previous_level_commit_note,
+    validate_commit_request,
+    world_model_compile_source,
+)
 from tycho.agent.modes import resolve_mode  # orchestration MODES table (single source of truth)
 from tycho.agent.events import Event, AgentSpec, AgentKind, on_events, on_agent_done  # event-driven agent graph
 from tycho.agent.context_config import resolve_context_config  # caching/history config (single source)
 from tycho.agent.vision import vision_profile  # per-model render scale + image-fidelity facts (single source)
+from tycho.config.settings import animation_numeric_text_enabled
 from tycho.config import TychoSettings  # typed, validated agent-core config (single source; replaces inline env reads)
 from tycho.prompts.render import render_prompt  # Jinja prompt assembly (all conditionals live in the .j2)
 
 # The actor system prompt (actor.system.j2) selects the world-model paragraph variant (single/orch/
-# trigger, via {% include %} of partials/wm_*.j2) and the meta-reflect addendum itself — no Python
-# lookup table here; agent.__init__ passes wm_variant + meta_reflect as render context.
+# trigger, via {% include %} of partials/wm_*.j2). Development meta-reflection is an explicit
+# terminal callback so it cannot consume or distort an action decision.
 # (The perception-sentence conditionals that used to live here as _perception_sys + anchor constants
 # are now {% if show_grid %}/{% if lossless_cells %} blocks in actor.system.j2 — visible where edited.)
+
+log = logging.getLogger("tycho.agent")
 
 
 def _flavor_for(model: str) -> str:
@@ -80,10 +106,7 @@ def _flavor_for(model: str) -> str:
         return "claude"
     if "gemma" in m or "gemini" in m:
         return "gemini"
-    # Qwen3.x has no dedicated file-tool vocabulary like Claude-Code/Gemini-CLI; the generic
-    # names (read_file/write_file/edit_file/ls/run_python) are exactly what it was trained on.
-    # The Qwen-specific piece is the SERVER tool-call parser (--tool-call-parser qwen3_xml),
-    # not the tool names — so qwen routes to generic (explicit, not a fall-through accident).
+    # Every other model gets the generic names (read_file/write_file/edit_file/ls/run_python).
     return "generic"
 
 
@@ -94,6 +117,22 @@ _ELIDE_FRAME_TEXT_TRIGGER = 1500
 _ELIDE_TOOL_TEXT_TRIGGER = 200
 
 
+class _AnimationSummaryUnavailable(Exception):
+    """The summary call answered without a usable plain-text summary."""
+
+
+def _assistant_history_text(reply: dict) -> str:
+    """Text stored for an assistant turn that made no tool call.
+
+    A reply can consist of reasoning only. Stored with empty content it would be serialised as an
+    empty text block (rejected by the Anthropic Messages API, and it would stay in history) or
+    leave a reasoning item with no output before the next user message. Store a minimal
+    placeholder instead; the reasoning blocks are kept unchanged beside it.
+    """
+    text = reply.get("text", "") or ""
+    return text if str(text).strip() else EMPTY_ASSISTANT_PLACEHOLDER
+
+
 def _clip_trace(s: str, cap: int = _TRACE_RESULT_CAP) -> str:
     """Head-preserving clip for the recorded trace (not the model-facing output, which is clipped in
     agent_tools._clip_ends). Keeps the start so a grid print shows row 0; appends an explicit
@@ -102,30 +141,112 @@ def _clip_trace(s: str, cap: int = _TRACE_RESULT_CAP) -> str:
     return s if len(s) <= cap else s[:cap] + f"… [+{len(s) - cap} chars; read the file for the rest]"
 
 
+def _decision_status_summary(trace: list[dict]) -> dict:
+    """Reduce a full tool trace to small counters suitable for live status telemetry."""
+    tools: Counter[str] = Counter()
+    durations: Counter[str] = Counter()
+    flags: Counter[str] = Counter()
+    non_tool_entries = 0
+    for item in trace:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("tool") or "")
+        if not name:
+            non_tool_entries += 1
+            continue
+        tools[name] += 1
+        duration = item.get("duration_ms")
+        if isinstance(duration, (int, float)) and duration >= 0:
+            durations[name] += float(duration)
+        for flag in ("invalid", "deferred", "final_commit", "committed"):
+            if item.get(flag):
+                flags[flag] += 1
+        if item.get("skipped"):
+            flags["skipped"] += 1
+        if name in {"write_file", "edit_file", "edit_function"}:
+            args = item.get("args")
+            path = str(args.get("path") or "") if isinstance(args, dict) else ""
+            basename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if basename in {"world_model.py", "worldmodel.py"}:
+                flags["world_model_edit"] += 1
+            elif basename in {"world_model.md", "worldmodel.md"}:
+                flags["world_model_note_write"] += 1
+    if non_tool_entries:
+        flags["non_tool_entries"] = non_tool_entries
+    return {
+        "tool_counts": dict(tools),
+        "tool_duration_ms": dict(durations),
+        "trace_flags": dict(flags),
+    }
+
+
+def action_outcome_label(state: str, *, level_just_completed: bool) -> str:
+    """Classify what an action produced: ``game_over`` / ``level_complete`` / ``ongoing``.
+
+    ``state`` is the engine state with the ``GameState.`` prefix already stripped.
+    """
+    if state == "GAME_OVER":
+        return "game_over"
+    if level_just_completed or state == "WIN":
+        return "level_complete"
+    return "ongoing"
+
+
+def action_endpoint_grid(frames, *, outcome: str, state: str, level_just_completed: bool):
+    """The grid an action actually PRODUCED, selected out of the engine's frame stack.
+
+    Single seam for every "what did that action result in?" read in this module, so the index rule
+    cannot be open-coded twice and drift (it already had been, in two places).
+
+    * ``ongoing`` -- the next playable board, always ``frame[-1]``.
+    * terminal (``level_complete`` / ``game_over``) -- the goal-reached or death render. The engine
+      appends renders in strict order, so that is ``frame[-2]`` when this action ENTERED a new level
+      (the new level's opening board is appended after the terminal) and ``frame[-1]`` when it did
+      not (final-level WIN, or a GAME_OVER that armed no advance).
+
+    ``frame[0]`` is never the answer: it is the first decorative animation tick, which on a real
+    advance can differ from the pre-action board by a single cell. Grading a model's prediction
+    against it means grading against a near-copy of the model's own input -- precisely on the level
+    wins that carry the most learning signal.
+
+    The advance test is ``level_just_completed and state != "WIN"``, mirroring the engine's own
+    branch (``next_level()`` arms the advance iff ``not is_last_level()``, else calls ``win()``), so
+    it stays right when a game completes a level and dies in the same action: ``lose()`` does not
+    disarm an advance already armed, so the stack still ends on the new level's board.
+
+    Returns ``None`` for an empty or missing stack -- a post-terminal ``perform_action`` returns
+    ``frame == []``. See ``tycho.harness.frame_stack`` for the full engine derivation.
+    """
+    if frames is None or not len(frames):
+        return None
+    if outcome == "ongoing":
+        return decision_frame(frames)
+    return terminal_frame(
+        frames,
+        level_advanced=level_was_entered(state, level_completed=level_just_completed),
+    )
+
+
 class TychoAgent(Agent):
     name = "tycho"
     _ctx_logged = False   # one-shot guard: log the resolved context config once per process, not per game
 
     def __init__(self, tools=None):
         self.cfg = LLMConfig.from_env()
-        # Reasoning. Default to "medium" when unset — ARC-AGI-3 is unsolvable without
-        # reasoning, and an EMPTY effort silently disables thinking on ALL backends.
-        # The 2026-06-17 Gemma run scored 0.28 with effort="" → thinking OFF for all 161
-        # calls; not a fair capability test. Set TYCHO_EFFORT="off" to deliberately disable.
-        # NOTE on Qwen3.x (vLLM): thinking is a BINARY enable_thinking toggle — there are NO
-        # provider-specific low/medium/high tiers. Any truthy TYCHO_EFFORT turns thinking on;
-        # the value is ignored on the OpenAI/vLLM path (only truthiness matters). So the Qwen
-        # reasoning ablation is on-vs-off, not a tier sweep.
-        # Agent-core config resolved + VALIDATED once through the typed TychoSettings (single source;
-        # replaces ~15 scattered os.environ.get() reads, each of which had its own default/parse — a
-        # DRY hazard). Read self.settings.<field> below. Backend knobs stay in llm_client; context/
-        # vision/mode keep their own typed resolvers, composed further down.
+        # Reasoning. The effort defaults to "medium" when unset, because an EMPTY effort disables
+        # thinking on every backend. Set TYCHO_EFFORT="off" to disable it deliberately. Chat
+        # templates differ in how they read effort (a binary enable_thinking toggle, or the
+        # literal low/medium/high value); the OpenAI-compatible transport forwards both fields.
+        # Agent-core config is resolved and validated once through the typed TychoSettings. Read
+        # self.settings.<field> below. Backend knobs stay in llm_client; context/vision/mode keep
+        # their own typed resolvers, composed further down.
         self.settings = TychoSettings.from_env()
         _eff = self.settings.effort
         # "off"/none/0/"" → disable thinking (the agent's policy on top of the raw resolution). Kept
         # here (not in Settings) because it's the agent's interpretation of effort, not a parse.
         self.effort = "" if _eff.lower() in ("", "off", "none", "0") else _eff
         self.max_tool_steps = self.settings.max_tool_steps
+        self._noop_tally: dict = {}   # (level, action) -> consecutive-or-not count of no-visible-change outcomes
         self.max_calls = self.settings.max_calls
         self.max_inference_cost_per_game = self.settings.max_inference_cost_per_game
         self.max_inference_cost_per_level = self.settings.max_inference_cost_per_level
@@ -138,37 +259,37 @@ class TychoAgent(Agent):
                 f"for LLM_MODEL={self.cfg.model!r}; no such rate is registered."
             )
         self.grid_keep = self.settings.grid_keep
-        # raw_reasoning (Opus extended-thinking) eviction: keep it only on the most recent N
-        # assistant turns (the 1M-context-overflow fix; default = grid_keep, resolved in Settings).
+        # Replayable provider reasoning eviction: keep it only on the most recent N assistant
+        # turns (the long-context-overflow fix; default = grid_keep, resolved in Settings).
         self.reasoning_keep = self.settings.reasoning_keep
         self.vision = self.settings.vision
-        # Base output budget. OpenAI Responses adds reasoning headroom; local Qwen reasons within
-        # this budget and decodes at ~57 tok/s, so it remains the main wall-clock lever there.
+        # Base output budget. OpenAI Responses adds reasoning headroom; a chat-completions
+        # endpoint reasons within this budget.
         self.max_tokens = self.settings.max_tokens
         self.retry_max_tokens = self.settings.retry_max_tokens
-        # H017 perception ablations — TYCHO_TEXT_GRID (full|diff|none) sets the STARTING grid/diff
-        # toggles (show_grid/show_diff are derived properties on Settings); the agent can flip them
-        # mid-game via set_verbosity. TYCHO_GRID_EMBEDS attaches the exact per-cell prompt_embeds.
+        # TYCHO_TEXT_GRID (full|diff|none) sets the STARTING grid/diff toggles (show_grid/show_diff
+        # are derived properties on Settings); the agent can flip them mid-game via set_verbosity.
         self.show_grid = self.settings.show_grid
         self.show_diff = self.settings.show_diff
-        self.grid_embeds = self.settings.grid_embeds
+        # An observation plugin may add a further channel to each frame message.
+        self._plugin_channel = optional_channels.enabled()
         # PERCEPTION GUARD: the agent must be able to SEE the board through at least one channel —
-        # the inline grid text, the rendered image (vision), or the exact-grid embeds. With vision
-        # OFF and TYCHO_TEXT_GRID=diff/none and no embeds, the prompt would describe an image/grid
+        # the inline grid text, the rendered image (vision), or a plugin channel. With vision OFF,
+        # TYCHO_TEXT_GRID=diff/none and no plugin channel, the prompt would describe an image/grid
         # that isn't there (worst on turn 0, which has no prior diff either) and the agent would be
         # blind. Force the full grid text on in that case — perception is non-negotiable; the text
         # grid is the always-available fallback. Log it so the silent override is visible.
-        if not self.vision and not self.show_grid and not self.grid_embeds:
+        if not self.vision and not self.show_grid and not self._plugin_channel:
             import sys as _sys
-            print(f"[tycho] vision off + TYCHO_TEXT_GRID={self.settings.text_grid} + no grid_embeds would leave NO board "
+            print(f"[tycho] vision off + TYCHO_TEXT_GRID={self.settings.text_grid} would leave NO board "
                   f"channel — forcing the full grid text ON (perception is required).", file=_sys.stderr)
             self.show_grid = True
             self.show_diff = True
         self.diff_mode = "on" if self.show_diff else "off"
         flavor = self.settings.tool_flavor or _flavor_for(self.cfg.model)
         self._flavor = flavor
-        # Resolve the four paper policies through one declarative table. Prompt selection, model
-        # ownership, actor-invoked delegation, and harness-triggered repair remain independent axes.
+        # Resolve the four policies through one declarative table. Model ownership, actor-invoked
+        # delegation, and harness-triggered repair remain independent axes.
         self.mode = self.settings.mode
         self._mode_spec = resolve_mode(self.mode)
         # A config file may declare a multi-agent topology
@@ -185,8 +306,9 @@ class TychoAgent(Agent):
             d.type == "builder" for d in self._agent_graph_decls)
         if graph_has_builder_decl and self._mode_spec.wm_variant == "none":
             raise ValueError(
-                "TYCHO_AGENT_GRAPH declares a builder, but TYCHO_MODE='no_world_model' disables the "
-                "executable world-model loop. Use TYCHO_MODE=trigger/orchestrator or remove the builder graph.")
+                "TYCHO_AGENT_GRAPH declares a builder, but "
+                f"TYCHO_MODE={self._mode_spec.name!r} disables the executable world-model loop. "
+                "Use TYCHO_MODE=trigger/orchestrator or remove the builder graph.")
         if graph_has_builder_decl and self._mode_spec.include_builder:
             raise ValueError(
                 "TYCHO_AGENT_GRAPH declares a harness-fired builder, but TYCHO_MODE is "
@@ -214,7 +336,7 @@ class TychoAgent(Agent):
         # Builders always receive it: their prompt asks for function-level refinement, while their
         # narrow tool set omits actor-only display controls such as set_verbosity.
         self._edit_func = self.settings.edit_func
-        wm_prompt_enabled = self._mode_spec.wm_variant != "none"
+        wm_prompt_enabled = self._world_model_enabled
         actor_edit_func = self._edit_func and wm_prompt_enabled
         self._tools_spec = tools or tool_specs(flavor, include_builder=self._orchestrator,
                                                include_edit_func=actor_edit_func,
@@ -225,13 +347,13 @@ class TychoAgent(Agent):
         # in the prompt only when vision is ON (no image → no fidelity claim).
         self._vision_profile = vision_profile(self.cfg.model)
         _img_lossless = self.vision and self._vision_profile.lossless_cells
-        # Assemble the actor system prompt from actor.system.j2 — the wm-variant selection, perception
-        # sentences, and meta-reflect addendum are all VISIBLE {% if %}/{% include %} in the template;
-        # we pass the booleans/variant, not assembled text.
         self._sys = render_prompt(
             "actor.system", colormap=_COLORMAP, wm_variant=self._mode_spec.wm_variant,
             vision=self.vision, show_grid=self.show_grid, show_diff=self.show_diff,
-            lossless_cells=_img_lossless, meta_reflect=self.settings.meta_reflect)
+            lossless_cells=_img_lossless,
+            meta_reflect=self.settings.meta_reflect,
+            # Only name edit_function where the actor is actually offered it.
+            edit_func=actor_edit_func)
         self.animation_summary_enabled = self.settings.animation_summary and self.vision
         self.animation_summary_video_enabled = (
             self.settings.animation_summary_video and _supports_animation_video(self.cfg)
@@ -247,10 +369,9 @@ class TychoAgent(Agent):
         self._animation_summary_video_scale = self._vision_profile.render_scale
         # Context-management + prompt-caching config — resolved through ONE source of truth
         # (tycho/agent/context_config.py) with orthogonal, self-describing switches and CACHE-FRIENDLY
-        # DEFAULTS (prompt_caching ON, history=tail_evict). This replaces the old conflated pair
-        # (TYCHO_CONTEXT_MODE=legacy + LLM_PROMPT_CACHE=off, both default-off) that silently produced
-        # no-cache runs. Old env names still resolve (back-compat); the resolved config is logged at
-        # startup + stamped in the manifest, so a silent revert is immediately visible.
+        # DEFAULTS (prompt_caching ON, history=tail_evict). The older names TYCHO_CONTEXT_MODE and
+        # LLM_PROMPT_CACHE still resolve; the resolved config is logged at startup and stamped in
+        # the manifest, so a run without caching is immediately visible.
         self._ctx_cfg = resolve_context_config(grid_keep_default=self.grid_keep)
         # history structure: tail_evict (append-only, cache-friendly) | truncate (mutate old turns,
         # cache-hostile) | collapse (deprecated). Kept on self.context_mode for the consumers below.
@@ -264,14 +385,14 @@ class TychoAgent(Agent):
         self.context_emergency_keep_turns = self._ctx_cfg.emergency_keep_turns
         self.context_emergency_recent_actions = self._ctx_cfg.emergency_recent_actions
         self.context_emergency_tool_results = self._ctx_cfg.emergency_tool_results
-        # Hard ceiling on images per request — MUST be <= the server's --limit-mm-per-prompt image,
-        # or vLLM 400s. Batched eviction is gated on a threshold that can exceed this cap, so the cap
-        # is a non-negotiable backstop after the batched pass. Default 4 matches common servers.
+        # Hard ceiling on images per request — it must not exceed the serving endpoint's per-request
+        # image limit, or the request is rejected. Batched eviction is gated on a threshold that can
+        # exceed this cap, so the cap is a non-negotiable backstop after the batched pass.
         self.cache_image_cap = self._ctx_cfg.image_cap
-        # ANTI-SILENT-REVERT: log the fully-resolved context config ONCE (the agent is built per game;
-        # a class flag prevents 25× spam) so a no-cache/wrong-history run is visible in the log on line
-        # one — the guardrail that would have caught the $6K no-cache H025 surprise. Also stamped into
-        # the manifest (run_parallel) so the config is recoverable from the result, not just the log.
+        # Log the fully-resolved context config ONCE (the agent is built per game; a class flag
+        # prevents one line per game) so a no-cache/wrong-history run is visible on the first log
+        # line. It is also stamped into the manifest (run_parallel), so the config is recoverable
+        # from the result, not just the log.
         if not TychoAgent._ctx_logged:
             import sys as _sys
             print(f"[tycho ctx config] {self._ctx_cfg.resolved()}", file=_sys.stderr)
@@ -282,14 +403,20 @@ class TychoAgent(Agent):
                   f"lossless_cells={_vp.lossless_cells} ({_vp.note})", file=_sys.stderr)
             TychoAgent._ctx_logged = True
 
+    @property
+    def _world_model_enabled(self) -> bool:
+        """Whether this mode carries the executable world-model loop."""
+        return self._mode_spec.wm_variant != "none"
+
     def reset(self, game_id, available_actions, ws_root=None, resume=False):
         # ws_root: durable workspace base (results/<run>/ws); default = ephemeral mkdtemp.
         # resume: keep the agent-authored world_model.py / notes already on disk (don't re-seed).
-        wm_enabled = self._mode_spec.wm_variant != "none"
-        self.ws = GameWorkspace(game_id, root=ws_root, render=True,
+        wm_enabled = self._world_model_enabled
+        self.ws = GameWorkspace(game_id, root=ws_root, render=self.vision,
                                 available_actions=available_actions, resume=resume,
                                 render_scale=self._vision_profile.render_scale,
-                                seed_world_model=wm_enabled)
+                                seed_world_model=wm_enabled,
+                                wm_variant=getattr(self._mode_spec, "wm_variant", "single"))
         self.exec = ToolExecutor(self.ws, wm_feedback_enabled=wm_enabled)
         self.history: list[dict] = []     # the one growing conversation
         self.calls = 0
@@ -315,11 +442,11 @@ class TychoAgent(Agent):
         if self._mode_spec.needs_builder or self._graph_has_builder:
             from tycho.agent.builder import WorldModelBuilder
             # builder shares the workspace/executor; its own lean conversation. Its tool set
-            # excludes invoke_builder + take_action (it neither recurses nor acts).
+            # excludes invoke_builder + commit_actions (it neither recurses nor acts).
             self.builder = WorldModelBuilder(
                 self.cfg, self.exec, tool_specs(self._flavor, include_builder=False,
                                                 include_edit_func=True,
-                                                include_take_action=False,
+                                                include_actions=False,
                                                 include_set_verbosity=False),
                 effort=self.effort, max_tokens=self.max_tokens)
         # trigger mode: the harness-side scheduler that fires the builder on (action committed ∧
@@ -331,10 +458,13 @@ class TychoAgent(Agent):
             self.dispatcher = TriggerDispatcher()
         self.builder_invocations = 0
         self._turn_builder_runs: list = []   # builder runs recorded in the current turn
+        self._turn_wm_probe: dict | None = None   # trigger-mode probe result of the current turn
         self._build_agent_graph()
         self.t = 0                        # global trace turn
         self.level = 0                    # current level
-        self.turn_in_level = 0            # turn counter WITHIN the level (#19)
+        self._meta_reflection_finalized = False
+        self._meta_reflection_result: dict | None = None
+        self.turn_in_level = 0            # turn counter WITHIN the level
         self.prev_levels_done = 0         # to detect a level completion
         self._last_committed_control: str | None = None
         self._pending_game_over_event: dict | None = None
@@ -342,6 +472,10 @@ class TychoAgent(Agent):
         self._reset_animation_summary_level_state()
         self._turn_animation_summaries: list = []
         self._last_tool_trace: list = []
+        self._pending_commit: dict | None = None
+        self._commit_sequence = 0
+        self._completed_commit_result: dict | None = None
+        self._game_over_commit_result: dict | None = None
         # Proprietary GPT reasoning is hidden, but Responses-backed transports can retain it behind
         # an opaque response ID. The chain is reset at level/reset boundaries and by context rescue.
         # Stored opaque reasoning can improve continuity, but its server-side context cannot be
@@ -366,6 +500,12 @@ class TychoAgent(Agent):
         return {
             "history": self.history,
             "calls": self.calls, "t": self.t, "level": self.level,
+            "meta_reflection_finalized": getattr(
+                self, "_meta_reflection_finalized", False
+            ),
+            "meta_reflection_result": getattr(
+                self, "_meta_reflection_result", None
+            ),
             "turn_in_level": self.turn_in_level, "prev_levels_done": self.prev_levels_done,
             "builder_invocations": self.builder_invocations,
             "token_stats": self.token_stats,
@@ -378,6 +518,9 @@ class TychoAgent(Agent):
             "last_col": getattr(self, "_last_col", None),
             "pending_game_over_event": getattr(self, "_pending_game_over_event", None),
             "pending_frame_boundary": getattr(self, "_pending_frame_boundary", None),
+            "pending_commit": getattr(self, "_pending_commit", None),
+            "game_over_commit_result": getattr(self, "_game_over_commit_result", None),
+            "commit_sequence": getattr(self, "_commit_sequence", 0),
             "animation_summary_cache": getattr(self, "_animation_summary_cache", {}),
             "animation_summary_count_this_level": getattr(self, "_animation_summary_count_this_level", 0),
             "animation_summary_last_signature": getattr(self, "_animation_summary_last_signature", None),
@@ -400,6 +543,10 @@ class TychoAgent(Agent):
         """Re-seat mutable state AFTER reset() has rebuilt ws/exec/builder against the durable dir."""
         self.history = s["history"]
         self.calls = s["calls"]; self.t = s["t"]; self.level = s["level"]
+        self._meta_reflection_finalized = bool(
+            s.get("meta_reflection_finalized", False)
+        )
+        self._meta_reflection_result = s.get("meta_reflection_result")
         self.turn_in_level = s["turn_in_level"]; self.prev_levels_done = s["prev_levels_done"]
         self.builder_invocations = s.get("builder_invocations", 0)
         self.token_stats = s.get("token_stats", self.token_stats)
@@ -410,6 +557,9 @@ class TychoAgent(Agent):
         self._last_committed_control = s.get("last_committed_control")
         self._last_row = s.get("last_row"); self._last_col = s.get("last_col")
         self._pending_game_over_event = s.get("pending_game_over_event")
+        self._pending_commit = s.get("pending_commit")
+        self._game_over_commit_result = s.get("game_over_commit_result")
+        self._commit_sequence = int(s.get("commit_sequence", 0))
         boundary = s.get("pending_frame_boundary")
         self._pending_frame_boundary = (
             boundary if boundary in ("game_start", "level_start", "attempt_restart") else None
@@ -446,6 +596,11 @@ class TychoAgent(Agent):
 
         Stop once the whole-game LLM-call budget is spent instead of committing an uninformed
         fallback action. The harness checks `is_done` before spending the next environment action."""
+        # A queued suffix needs no further inference. Let it drain unless the outer harness reaches
+        # an action or terminal boundary; those controls remain authoritative.
+        if self.has_pending_control():
+            self._done_reason = None
+            return False
         cost = self.inference_cost_usd()
         levels_done = int(getattr(latest_frame, "levels_completed", self._budget_level) or 0)
         if levels_done > self._budget_level:
@@ -466,6 +621,17 @@ class TychoAgent(Agent):
             return True
         self._done_reason = None
         return False
+
+    def has_pending_control(self) -> bool:
+        return self._has_pending_commit_actions()
+
+    def _has_pending_commit_actions(self) -> bool:
+        commit = getattr(self, "_pending_commit", None)
+        return bool(
+            commit
+            and not commit.get("stop_reason")
+            and int(commit.get("next_index", 0)) < len(commit.get("actions") or [])
+        )
 
     @property
     def done_reason(self) -> str | None:
@@ -491,6 +657,7 @@ class TychoAgent(Agent):
         }
 
     def choose_action(self, frames, latest_frame, available_actions) -> ActionChoice:
+        _decision_token_stats_before = dict(self.token_stats)
         grid = latest_frame.frame[-1]
         avail = [a.name for a in available_actions]
         game_avail = [a.name for a in normalize_game_actions(available_actions)]
@@ -499,13 +666,23 @@ class TychoAgent(Agent):
         self._active_tools_spec = self._tools_with_available_actions(avail)
         state = str(latest_frame.state).replace("GameState.", "")
         levels_done = latest_frame.levels_completed
+        self._turn_animation_summaries = []
+        self._turn_builder_runs = []
+        self._turn_wm_probe = None
 
         # --- LEVEL TRANSITION: levels_completed rose since last turn → a level was just solved.
         # First consolidate the just-finished level while the old-level transcript is still present;
         # then reset history and present the next level as a fresh decision problem. ---
         level_just_completed = levels_done > self.prev_levels_done
+        self._observe_pending_commit(latest_frame, level_just_completed=level_just_completed)
+        previous_level_commit_note = ""
         if level_just_completed:
-            self._dispatch(Event.LEVEL_COMPLETE)  # boundary consolidation for the just-completed level
+            self._stop_pending_commit("level_complete")
+            # The level-completing sequence's result belongs to the level it completed: put it in
+            # the old transcript BEFORE consolidation reads it, and carry only a one-line labelled
+            # note into the next level's fresh transcript.
+            previous_level_commit_note = self._close_level_completing_commit()
+            self._consolidate_completed_level()
             self._reset_history_for_new_level()   # THEN clear the transcript: each level is faced fresh,
                                                   # carry-forward lives on disk (notes/ + world_model.py),
                                                   # which the fresh-level frame message points the agent to.
@@ -518,7 +695,7 @@ class TychoAgent(Agent):
         self.prev_levels_done = levels_done
 
         # action is what PRODUCED this frame; the very first frame of a level had no action
-        # (it's the initial/reset state) → record None, not a misleading "RESET" (#6).
+        # (it's the initial/reset state) → record None, not a misleading "RESET".
         self.ws.record(grid, level=self.level, turn_in_level=self.turn_in_level,
                        action=getattr(self, "_last_action", None) if self.turn_in_level > 0 else None,
                        row=getattr(self, "_last_row", None), col=getattr(self, "_last_col", None),
@@ -526,9 +703,60 @@ class TychoAgent(Agent):
         self.exec.cur_grid = [list(map(int, row)) for row in grid]  # back-compat; unused since zoom removed
         self.exec.available = game_avail  # world-model auto-feedback expands only frame-declared game actions
 
-        # Feed the new frame as a FRESH USER MESSAGE: the grid INLINE (space-separated,
-        # #9/#16) + the within-level diff, plus the rendered PNG. The prior tool-use turn
-        # was already closed with its toolResult, so this user message is well-formed.
+        # Trigger mode remains an operator-selected guard around every primitive result. If the
+        # executable model now fails its observed transition, repair it before any queued suffix.
+        trigger_fire = False
+        had_game_over_event = bool(getattr(self, "_pending_game_over_event", None))
+        if self.dispatcher is not None and had_game_over_event and self.calls < self.max_calls:
+            self._stop_pending_commit("game_over_reset")
+        elif self.dispatcher is not None and self.turn_in_level > 0:
+            if self.calls < self.max_calls:
+                trigger_fire = self.dispatcher.should_fire(self.level, self.exec)
+                # Countable per-turn record of the probe, including the no-verdict statuses that
+                # deliberately do not fire the builder.
+                self._turn_wm_probe = self.dispatcher.last_signal
+            if trigger_fire:
+                self._stop_pending_commit("trigger_world_model_mismatch")
+
+        # Structural availability can change after an action. Never submit a now-unavailable queued
+        # control, even under guard=none.
+        pending = getattr(self, "_pending_commit", None)
+        if pending and self._has_pending_commit_actions():
+            next_action = pending["actions"][pending["next_index"]]["action"]
+            if next_action not in set(avail):
+                self._stop_pending_commit(f"next_action_unavailable:{next_action}")
+
+        can_continue_commit = self._has_pending_commit_actions() and not (
+            getattr(self, "_pending_commit", None) or {}
+        ).get("stop_reason")
+
+        animation_parts: list[dict] = []
+        if not had_game_over_event:
+            animation_parts = self._animation_summary_parts(
+                latest_frame.frame,
+                action=getattr(self, "_last_action", None),
+                row=getattr(self, "_last_row", None),
+                col=getattr(self, "_last_col", None),
+                terminal="nonterminal",
+                level_just_completed=level_just_completed,
+                summarize=not can_continue_commit,
+            )
+
+        if can_continue_commit:
+            if self.dispatcher is not None:
+                self._dispatch(Event.ACTION_SUBMITTED, {
+                    "level": self.level, "wm_inaccuracy_fire": False,
+                })
+            choice = self._emit_pending_choice()
+            return self._finalize_choice(
+                choice,
+                trace=[],
+                token_stats_before=_decision_token_stats_before,
+            )
+
+        # Feed the new frame as a FRESH USER MESSAGE: the grid INLINE (space-separated) + the
+        # within-level diff, plus the rendered PNG. The prior tool-use turn was already closed
+        # with its tool result, so this user message is well-formed.
         # ROLLING mode: collapse the PRIOR turn (its grid/image + tool transcript) down to just
         # the committed action BEFORE adding the new frame, so the persistent prefix is
         # [system, a1..a_{N-1}] — byte-stable across turns → prefix-cache hit; only the new grid
@@ -536,32 +764,46 @@ class TychoAgent(Agent):
         if self.context_mode == "collapse":
             self._collapse_prev_turn()
 
-        self._turn_animation_summaries = []
-        had_game_over_event = bool(getattr(self, "_pending_game_over_event", None))
         content = self._game_over_evidence_parts()
+        game_over_commit_text = self._game_over_commit_result_text()
+        if game_over_commit_text:
+            # Directly after the GAME_OVER evidence text, before its animation/PNG attachments.
+            content.insert(1 if content else 0, {"text": game_over_commit_text})
+        if previous_level_commit_note:
+            content.append({"text": previous_level_commit_note})
+        completed_commit = getattr(self, "_pending_commit", None)
+        if completed_commit is not None:
+            if not completed_commit.get("stop_reason"):
+                completed_commit["stop_reason"] = "sequence_complete"
+            content.append({"text": macro_result_text(completed_commit)})
+            self._completed_commit_result = copy.deepcopy(completed_commit)
+            self._discard_pending_commit()
         if not had_game_over_event:
-            content.extend(self._animation_summary_parts(
-                latest_frame.frame,
-                action=getattr(self, "_last_action", None),
-                row=getattr(self, "_last_row", None),
-                col=getattr(self, "_last_col", None),
-                terminal="nonterminal",
-                level_just_completed=level_just_completed,
-            ))
+            content.extend(animation_parts)
         frame_boundary = getattr(self, "_pending_frame_boundary", None)
-        content.append({"text": self._frame_message(grid, state, avail, frame_boundary)})
-        self._pending_frame_boundary = None
         png = self.ws.current_png(self.level, self.turn_in_level) if self.vision else None
+        if self.vision and not png:
+            raise RuntimeError(
+                f"Vision is enabled but the current observation PNG is missing "
+                f"(level {self.level}, turn {self.turn_in_level})"
+            )
+        content.append({
+            "text": self._frame_message(
+                grid,
+                state,
+                avail,
+                frame_boundary,
+                completed_commit=completed_commit,
+                image_attached=bool(png),
+            )
+        })
+        self._pending_frame_boundary = None
         if png is not None:
             content.append({"image_png": png})
-        # H017 exact-grid channel: attach the merge-proof per-cell embeds (prompt_embeds).
-        # Only the latest frame carries it (it's a ~57MB payload; never replay older ones —
-        # _truncate_old_grids strips it alongside images). Silently skips if unbuildable here.
-        if self.grid_embeds:
-            from tycho.workspace.optional_channels import grid_embeds_part
-            part = grid_embeds_part(grid)
-            if part is not None:
-                content.append({"grid_embeds_part": part})
+        # Parts of an observation plugin, if one is active. Only the latest frame carries them;
+        # history retention drops older copies.
+        if self._plugin_channel:
+            content.extend(optional_channels.frame_parts(grid))
         self.history.append({"role": "user", "content": content})
 
         # truncate edits OLD turns in place (cache-hostile); tail_evict only mutates old heavy
@@ -573,8 +815,6 @@ class TychoAgent(Agent):
             self._truncate_old_grids()
 
         _token_stats_before = dict(self.token_stats)
-        self._turn_builder_runs = []   # builder activity THIS turn (trigger fire at turn START +
-                                       # any actor-pull during _run_until_action) — drained below
         # TRIGGER-MODE BUILDER — fires at the START of the turn: AFTER the new frame is recorded +
         # shown (so its inaccuracy probe sees the transition the just-arrived frame completes = the
         # PRIOR committed action's outcome), but BEFORE the actor reasons, so the actor decides THIS
@@ -584,8 +824,9 @@ class TychoAgent(Agent):
         if self.dispatcher is not None and had_game_over_event and self.calls < self.max_calls:
             self._dispatch(Event.GAME_OVER_RESET, {"level": self.level, "game_over_reset": True})
         elif self.dispatcher is not None and self.turn_in_level > 0:
-            fire = self.calls < self.max_calls and self.dispatcher.should_fire(self.level, self.exec)
-            self._dispatch(Event.ACTION_SUBMITTED, {"level": self.level, "wm_inaccuracy_fire": fire})
+            self._dispatch(Event.ACTION_SUBMITTED, {
+                "level": self.level, "wm_inaccuracy_fire": trigger_fire,
+            })
         # LEVEL_START builder fire: a NEW level's first frame is now recorded + shown. Fire the
         # builder so it can check the new init frame against the model BEFORE the actor acts — a
         # new level can introduce colors/layout/decode rules the prior-level model can't anticipate,
@@ -593,35 +834,76 @@ class TychoAgent(Agent):
         # notes/level_<L-1>_insights.md (boundary consolidation). Skipped at game start
         # (level 0 turn 0). Placed AFTER the frame append + _turn_builder_runs reset so the report
         # is recorded in the trace and lands in history AFTER the new-level frame.
-        elif self.dispatcher is not None and self.turn_in_level == 0 and self.level > 0 \
+        # Gated on the frame boundary being a REAL level completion: turn 0 of a level above 0 is
+        # also reached after an actor RESET or a GAME_OVER reset, where no level was finished and
+        # the "just-finished level is now an observed terminal" kickoff would be false.
+        elif self.dispatcher is not None and frame_boundary == "level_start" \
+                and self.turn_in_level == 0 and self.level > 0 \
                 and self.calls < self.max_calls:
             self._dispatch(Event.LEVEL_START, {"level": self.level, "at_level_start": True})
-        choice, trace = self._run_until_action(available_actions)
+        choice, trace = self._run_until_commit(available_actions)
+        return self._finalize_choice(choice, trace=trace, token_stats_before=_token_stats_before)
+
+    def _finalize_choice(self, choice: ActionChoice, *, trace: list,
+                         token_stats_before: dict) -> ActionChoice:
+        """Attach one primitive's trace metadata and advance environment-action counters."""
+
         self._last_tool_trace = trace
         token_delta = {
-            k: int(self.token_stats.get(k, 0)) - int(_token_stats_before.get(k, 0))
+            k: int(self.token_stats.get(k, 0)) - int(token_stats_before.get(k, 0))
             for k in self.token_stats
         }
-
+        environment_action = {"action": choice.action.name}
+        if choice.action == GameAction.ACTION6:
+            environment_action.update(
+                row=getattr(choice, "y", None), col=getattr(choice, "x", None)
+            )
         choice.reasoning = {**(choice.reasoning or {}),
                             "t": self.t, "calls": self.calls,
                             "level": self.level, "turn_in_level": self.turn_in_level,
                             "token_stats": dict(self.token_stats),
                             "token_delta": token_delta,
+                            "environment_action": environment_action,
                             "tool_trace": trace,
                             "workspace": self.ws.snapshot(self.level, self.turn_in_level)}
+        if self._completed_commit_result is not None:
+            choice.reasoning["previous_commit_result"] = self._completed_commit_result
+            self._completed_commit_result = None
         if self._log_io:
             from tycho.serving.llm_client import take_recording
             choice.reasoning["llm_calls"] = take_recording()
         self._last_action = choice.action.name
         self._last_committed_control = choice.action.name
         # (Trigger-mode builder now fires at the START of the turn — see above — so the actor's
-        # _run_until_action already reasoned on the corrected model. Nothing to fire here.)
+        # _run_until_commit already reasoned on the corrected model. Nothing to fire here.)
         # Record this turn's builder activity: which agent ran, why it ran, and its report.
         if self._turn_builder_runs:
             choice.reasoning["builder_runs"] = self._turn_builder_runs
+        if getattr(self, "_turn_wm_probe", None):
+            choice.reasoning["wm_probe"] = dict(self._turn_wm_probe)
         if self._turn_animation_summaries:
             choice.reasoning["animation_summaries"] = self._turn_animation_summaries
+        if trace and os.environ.get("TYCHO_GAME_STATUS_DIR"):
+            try:
+                from tycho.harness.run_status import process_status_store
+
+                store = process_status_store()
+                if store is not None:
+                    reasoning = choice.reasoning or {}
+                    store.note_decision(
+                        decision_index=self.t,
+                        level=self.level,
+                        turn_in_level=self.turn_in_level,
+                        **_decision_status_summary(trace),
+                        commit_id=str(reasoning.get("commit_id") or ""),
+                        commit_length=int(reasoning.get("commit_length", 1) or 1),
+                        commit_guard=str(reasoning.get("commit_guard") or ""),
+                        defaulted=str(reasoning.get("src") or "").startswith("default"),
+                        token_delta=token_delta,
+                    )
+            except Exception:
+                # Live telemetry is best-effort and must never change a scored action.
+                pass
         # track in (row, col) for the next turn's metadata (engine x/y → row/col)
         r = (choice.reasoning or {}).get("row")
         c = (choice.reasoning or {}).get("col")
@@ -632,13 +914,10 @@ class TychoAgent(Agent):
         return choice
 
     # ------------------------------------------------------------------------------------------
-    # Event-driven agent graph (T2 3/3). The actor's lifecycle emits EVENTS; auxiliary agents
-    # (the level-boundary consolidator; the trigger-mode builder) are AgentSpecs that fire on them. This
-    # replaces the two special-cased inline hooks (the boundary consolidation call + the post-commit
-    # builder block) with ONE dispatch path, so adding the future simplify/QA or fan-out agents is
-    # a new AgentSpec, not new control flow. ADDITIVE: single/orchestrator carry ONLY the scribe
-    # spec, whose run is the verbatim _summarize_level, fired on the same LEVEL_COMPLETE condition
-    # at the same point — so their behaviour is byte-identical to the inline call.
+    # Event-driven agent graph. The actor's lifecycle emits EVENTS; auxiliary agents (the level
+    # consolidator; the trigger-mode builder) are AgentSpecs that fire on them, so both run through
+    # ONE dispatch path. Single, orchestrator and no-world-model carry only the scribe spec, whose
+    # run is _summarize_level, fired on LEVEL_COMPLETE.
     def _build_agent_graph(self) -> None:
         """Construct the auxiliary-agent graph. The ACTOR is implicit (it IS this object's
         choose_action); these are the agents triggered by its lifecycle events. When a DECLARATIVE
@@ -648,9 +927,13 @@ class TychoAgent(Agent):
             self.agents = self._build_agent_graph_from_decls(self._agent_graph_decls)
             return
         specs: list[AgentSpec] = [
-            # the level-boundary consolidator — present in EVERY mode; documents the level before the next.
-            AgentSpec(id="scribe", trigger=on_events(Event.LEVEL_COMPLETE), kind=AgentKind.LLM,
-                      sees_full_history=True, run=lambda ctx: self._summarize_level()),
+            AgentSpec(
+                id="scribe",
+                trigger=on_events(Event.LEVEL_COMPLETE),
+                kind=AgentKind.LLM,
+                sees_full_history=True,
+                run=lambda ctx: self._summarize_level(),
+            )
         ]
         if self.dispatcher is not None:
             # trigger mode: the builder fires on (a) a committed action whose outcome the model
@@ -718,6 +1001,10 @@ class TychoAgent(Agent):
             if spec.run is not None and spec.trigger(event, ctx):
                 spec.run(ctx)
 
+    def _consolidate_completed_level(self) -> None:
+        """Persist completed-level mechanics before the intentional transcript reset."""
+        self._dispatch(Event.LEVEL_COMPLETE)
+
     def _run_trigger_builder(self, level: int, at_level_start: bool = False,
                              game_over_reset: bool = False) -> None:
         """trigger-mode builder agent: fire the builder SYNC, account it, inject its advisory report
@@ -738,6 +1025,19 @@ class TychoAgent(Agent):
             "[auto world-model builder fired — advisory, you decide the action]\n" + report})
 
     def _summarize_level(self):
+        """Run advisory level consolidation without allowing it to end scored play."""
+        try:
+            self._summarize_level_impl()
+        except Exception as exc:  # noqa: BLE001 - every consolidation operation is advisory
+            try:
+                self._write_level_insight_fallback(
+                    self.level,
+                    f"{type(exc).__name__} during level consolidation",
+                )
+            except Exception:  # noqa: BLE001 - even fallback I/O must remain fail-open
+                pass
+
+    def _summarize_level_impl(self):
         """On level completion, consolidate terminal evidence before the level transcript is reset.
 
         The completed level's observed terminal lives in level_<L>/terminal.* (written by the outer
@@ -745,31 +1045,48 @@ class TychoAgent(Agent):
         world_model.py; in builder-owned modes it writes model-relevant terminal insight to
         notes/world_model.md for the builder and leaves world_model.py alone."""
         if self.calls >= self.max_calls:
-            self._write_level_insight_fallback(self.level, "LLM-call budget exhausted before consolidation")
+            self._write_level_insight_fallback(
+                self.level, "LLM-call budget exhausted before consolidation"
+            )
             return
-        self.history.append({"role": "user",
-                              "content": render_prompt(
-                                  "scribe.user", level=self.level,
-                                  actor_writes_wm=self._mode_spec.actor_writes_wm,
-                                  wm_variant=self._mode_spec.wm_variant)})
-        # let the model make a couple of tool calls to write the summary, then continue
+        self.history.append({
+            "role": "user",
+            "content": render_prompt(
+                "scribe.user",
+                level=self.level,
+                actor_writes_wm=self._mode_spec.actor_writes_wm,
+                wm_variant=self._mode_spec.wm_variant,
+            ),
+        })
+
+        # Let the actor make a couple of workspace edits, then continue.
         for _ in range(3):
             if self.calls >= self.max_calls:
                 break
-            reply = self._chat("level_summary")
+            try:
+                reply = self._chat("level_summary")
+            except Exception as exc:  # noqa: BLE001 - consolidation is advisory
+                self._write_level_insight_fallback(
+                    self.level,
+                    f"{type(exc).__name__} during level consolidation",
+                )
+                return
             self.calls += 1
             self._note_llm_reply(reply)
             calls = reply.get("tool_calls") or []
-            self.history.append({"role": "assistant", "content": reply.get("text", ""),
-                                 "tool_calls": calls or None, "raw_reasoning": reply.get("raw_reasoning"),
-                                 "reasoning_items": reply.get("reasoning_items")})
+            self.history.append({
+                "role": "assistant",
+                "content": reply.get("text", "") if calls else _assistant_history_text(reply),
+                "tool_calls": calls or None,
+                "raw_reasoning": reply.get("raw_reasoning"),
+                "reasoning_items": reply.get("reasoning_items"),
+            })
             if not calls:
                 break
             results = []
             for c in calls:
-                # ignore any take_action during the summary step; only run cognitive tools
-                if canonical(c["name"]) == "take_action":
-                    out = "(skip — finish the summary first)"
+                if canonical(c["name"]) == "commit_actions":
+                    out = "(skip — environment actions are unavailable during level consolidation)"
                 elif self._is_builder_owned_world_model_edit(c):
                     out = self._world_model_edit_block_message(summary=True)
                 else:
@@ -777,6 +1094,108 @@ class TychoAgent(Agent):
                 results.append({"id": c["id"], "name": c["name"], "output": out})
             self.history.append({"role": "tool", "results": results})
         self._write_level_insight_fallback(self.level, "summary pass did not create the requested note")
+
+    def _level_boundary_metadata(self, level: int) -> tuple[str, str]:
+        """Return compact exact metadata without embedding the terminal grid."""
+
+        def compact_json(path: str, keys: tuple[str, ...]) -> str:
+            raw = self.ws.read_file(path, max_bytes=512_000)
+            if raw.startswith("(no such file"):
+                return json.dumps({"source": path, "status": "missing"}, sort_keys=True)
+            try:
+                value = json.loads(raw)
+            except (TypeError, ValueError):
+                return json.dumps({"source": path, "status": "invalid_json"}, sort_keys=True)
+            if not isinstance(value, dict):
+                return json.dumps({"source": path, "status": "unexpected_shape"}, sort_keys=True)
+            compact = {key: value[key] for key in keys if key in value}
+            compact["source"] = path
+            return json.dumps(compact, sort_keys=True, separators=(",", ":"))
+
+        return (
+            compact_json(
+                f"level_{level}/solved.json",
+                ("action", "row", "col"),
+            ),
+            compact_json(
+                f"level_{level}/terminal.json",
+                ("level", "pre_turn", "outcome", "action", "row", "col"),
+            ),
+        )
+
+    def _write_deterministic_level_insight(self, level: int, *, reason: str = "") -> None:
+        """Carry exact level evidence forward without another model call.
+
+        Used when the model-written summary did not produce the level note. Existing
+        agent-authored notes (the level note, actor beliefs, a playbook file if the agent keeps
+        one) are retained verbatim alongside the exact solved/terminal records.
+        """
+        if getattr(self, "ws", None) is None:
+            return
+        marker = "<!-- tycho deterministic level carry-forward -->"
+        path = f"notes/level_{level}_insights.md"
+        existing = self.ws.read_file(path, max_bytes=12000)
+        if marker in existing:
+            return
+        if existing.startswith("(no such file"):
+            existing = ""
+        playbook = self.ws.read_file("notes/playbook.md", max_bytes=12000)
+        if playbook.startswith("(no such file"):
+            playbook = ""
+        actor_beliefs = self.ws.read_file("notes/actor_beliefs.md", max_bytes=12000)
+        if actor_beliefs.startswith("(no such file"):
+            actor_beliefs = ""
+        solved, terminal = self._level_boundary_metadata(level)
+        sections = [
+            marker,
+            f"# Level {level} Insights",
+            "",
+            "Deterministic carry-forward created at level completion. The prior conversation was "
+            "cleared; treat the retained actor notes, exact records, and persistent workspace "
+            "files below as evidence.",
+        ]
+        if reason:
+            sections.extend([
+                "",
+                f"Harness note: {reason}. This explains why deterministic carry-forward was used; "
+                "it is not a game hypothesis.",
+            ])
+        if existing.strip():
+            sections.extend(["", "## Existing agent note", "", existing.strip()])
+        if actor_beliefs.strip():
+            sections.extend([
+                "",
+                "## Actor beliefs at the boundary",
+                "",
+                actor_beliefs.strip(),
+            ])
+        if playbook.strip():
+            sections.extend([
+                "",
+                "## Verified / assumed / plan playbook at the boundary",
+                "",
+                playbook.strip(),
+            ])
+        sections.extend([
+            "",
+            "## Exact solved metadata",
+            "",
+            solved.strip(),
+            "",
+            "## Exact terminal metadata",
+            "",
+            terminal.strip(),
+            "",
+            "## Persistent reusable state",
+            "",
+            "- `notes/actor_beliefs.md` remains the actor's current durable hypothesis state when present.",
+            "- `notes/playbook.md` remains the current compact predictive playbook when present.",
+            "- `notes/world_model.md` and `world_model.py` remain available when present.",
+            "- `notes/animation_evidence.md` and saved animation event directories remain available when present.",
+            f"- Raw completed-level evidence remains under `level_{level}/`.",
+            "",
+        ])
+        self.ws.write_file(path, "\n".join(sections))
 
     def _write_level_insight_fallback(self, level: int, reason: str) -> None:
         """Ensure level-boundary carry-forward exists if the LLM summary failed to write it."""
@@ -786,16 +1205,12 @@ class TychoAgent(Agent):
         existing = self.ws.read_file(path, max_bytes=200)
         if not existing.startswith("(no such file"):
             return
-        solved = self.ws.read_file(f"level_{level}/solved.json", max_bytes=1000)
-        terminal = self.ws.read_file(f"level_{level}/terminal.json", max_bytes=1800)
-        content = (
-            f"# Level {level} Insights\n\n"
-            f"Deterministic fallback note: {reason}. The LLM consolidation step did not write "
-            "a carry-forward note before the next level began.\n\n"
-            f"solved.json:\n{solved}\n\n"
-            f"terminal.json:\n{terminal}\n"
+        self._write_deterministic_level_insight(
+            level,
+            reason=(
+                f"LLM consolidation did not produce the requested note ({reason})"
+            ),
         )
-        self.ws.write_file(path, content)
 
     def _chat(self, call_type, max_tokens=None):
         """chat_tools wrapper implementing bounded Responses-API state for proprietary GPT.
@@ -813,20 +1228,22 @@ class TychoAgent(Agent):
             return chat_tools(self.history, getattr(self, "_active_tools_spec", self._tools_spec),
                               self.cfg, system=self._sys,
                               max_tokens=max_tokens or self.max_tokens, effort=self.effort,
-                              call_type=call_type, cache_anchor_index=self._cache_anchor_index())
+                              call_type=call_type, cache_anchor_index=self._cache_anchor_index(),
+                              tool_choice=getattr(self, "_active_tool_choice", None))
         live = self._prev_response_id is not None
         reply = chat_tools(self.history, getattr(self, "_active_tools_spec", self._tools_spec),
                            self.cfg, system=self._sys,
                            max_tokens=max_tokens or self.max_tokens, effort=self.effort, call_type=call_type,
                            prev_response_id=self._prev_response_id if live else None,
                            since=self._chain_sent_upto if live else 0,
-                           cache_anchor_index=self._cache_anchor_index())
+                           cache_anchor_index=self._cache_anchor_index(),
+                           tool_choice=getattr(self, "_active_tool_choice", None))
         rid = reply.get("response_id")
         if rid:
             self._prev_response_id = rid
             # The server stores BOTH the request and this assistant response. The caller appends one
             # assistant history item immediately after _chat returns, so skip it on the next delta;
-            # otherwise function_call/toolUse is duplicated alongside previous_response_id.
+            # otherwise the function call is duplicated alongside previous_response_id.
             self._chain_sent_upto = len(self.history) + 1
         else:
             # no id back (e.g. transient) → drop the chain; next call full-resends from history
@@ -874,15 +1291,15 @@ class TychoAgent(Agent):
                       "visible_history_preserved": True})
 
     def _cache_anchor_index(self, history: list[dict] | None = None) -> int:
-        """Last provider-message index safe for a rolling cache point.
+        """Last provider-message index safe for a rolling cache breakpoint.
 
         "Safe" means every message up to this point is expected to remain byte-identical under
-        Tycho's future retention policy. Messages that still carry images, prompt-embeds, raw
+        Tycho's future retention policy. Messages that still carry images, plugin parts, raw
         reasoning, or elidable heavy text/tool payloads are intentionally outside the cached prefix:
-        those payloads may be stripped later, and a cache point beyond them would pay cache-write
+        those payloads may be stripped later, and a cache breakpoint beyond them would pay cache-write
         cost for a prefix that Tycho itself is likely to mutate.
 
-        Return -1 to disable the rolling conversation cache point for this call. `chat_tools` treats
+        Return -1 to disable the rolling conversation cache breakpoint for this call. `chat_tools` treats
         None as "use provider fallback", so the agent passes an explicit negative anchor when its
         own retention policy says no stable message exists.
         """
@@ -908,7 +1325,7 @@ class TychoAgent(Agent):
 
     def _first_cache_mutable_message_index(self, history: list[dict]) -> int | None:
         for i, msg in enumerate(history):
-            if _has_image(msg) or _has_grid_embeds(msg) or _has_reasoning(msg):
+            if _has_image(msg) or _has_plugin_part(msg) or _has_reasoning(msg):
                 return i
             if getattr(self, "cache_text_keep", 0) > 0 and _is_elidable_text_block(msg):
                 return i
@@ -926,7 +1343,8 @@ class TychoAgent(Agent):
                                  event_turn: int | None = None,
                                  event_root: str | None = None,
                                  level_just_completed: bool = False,
-                                 force: bool = False) -> list[dict]:
+                                 force: bool = False,
+                                 summarize: bool = True) -> list[dict]:
         """Persist numeric animation evidence and optionally attach a short text summary.
 
         The contact sheet is sent only to a transient summarizer call over a copied actor history.
@@ -942,6 +1360,7 @@ class TychoAgent(Agent):
 
         try:
             decision = analyze_frame_sequence(frames, self._animation_evidence_config)
+            numeric_summary = numeric_animation_summary(frames)
         except Exception as e:  # noqa: BLE001
             self._turn_animation_summaries.append({
                 "terminal": terminal, "action": action, "error": f"{type(e).__name__}: {e}",
@@ -956,15 +1375,22 @@ class TychoAgent(Agent):
         reused = cached is not None
         summary = cached or ""
         skipped = ""
+        skipped_by_filter = False
+        # Off by default: the classifier still selects what gets a model-written summary, but its
+        # labels and numeric statements stay out of everything the model reads.
+        numeric_text = animation_numeric_text_enabled()
         summary_available = (
             self.animation_summary_enabled
             and self.cache_image_cap > 0
             and (terminal != "game_over" or self.animation_summary_include_game_over)
         )
-        should_summarize = (decision.surface or force) and summary_available
+        should_summarize = summarize and (decision.surface or force) and summary_available
         if not should_summarize:
-            if not decision.surface and not force:
+            if not summarize:
+                skipped = "visual summary deferred while committed sequence continues; frames saved"
+            elif not decision.surface and not force:
                 skipped = f"deterministic filter classified this as {decision.category}"
+                skipped_by_filter = True
             elif not self.animation_summary_enabled:
                 skipped = "visual summary disabled or unavailable; frames saved"
             elif self.cache_image_cap <= 0:
@@ -986,7 +1412,11 @@ class TychoAgent(Agent):
                     self._animation_summary_cache[sig] = summary
                     self._animation_summary_count_this_level += 1
         if should_summarize and not summary and not skipped:
-            skipped = "summary call returned no text"
+            skipped = (
+                getattr(self, "_animation_summary_unavailable", "")
+                or "summary call returned no text"
+            )
+        self._animation_summary_unavailable = ""
         event = self._record_animation_evidence(
             frames,
             decision,
@@ -998,10 +1428,12 @@ class TychoAgent(Agent):
             event_turn=event_turn,
             summary=summary,
             reused=reused,
-            skipped=skipped,
-            signature=sig,
+            skipped=skipped if numeric_text or not skipped_by_filter else "",
+            signature=sig if numeric_text else None,
             frame_hash=frame_hash,
+            numeric_summary=numeric_summary,
             storage_root=event_root,
+            record_verdicts=numeric_text,
         )
         event_dir = (
             event.get("workspace_directory", event.get("directory", "")) if event else ""
@@ -1022,6 +1454,10 @@ class TychoAgent(Agent):
             "signature": sig,
             "selected_frame_hash": frame_hash,
             "workspace_dir": event_dir or None,
+            # Kept in the trace whether or not the model is shown them.
+            "reasons": list(decision.reasons),
+            "numeric_summary": numeric_summary,
+            "numeric_text_shown": numeric_text,
         }
 
         self._turn_animation_summaries.append({**trace, **({"summary": summary} if summary else {})})
@@ -1033,9 +1469,10 @@ class TychoAgent(Agent):
                 original_frame_count=decision.original_frame_count,
                 selected_frames=decision.selected_original_indices,
                 reused=reused,
-                skipped=skipped,
+                skipped=skipped if numeric_text or not skipped_by_filter else "",
                 summary=summary,
                 event_dir=event_dir,
+                numeric_text=numeric_text,
                 event_level=self.level if event_level is None else event_level,
                 event_turn=self.turn_in_level if event_turn is None else event_turn,
             )
@@ -1045,9 +1482,11 @@ class TychoAgent(Agent):
             terminal=terminal,
             decision=decision,
             reused=reused,
-            skipped=skipped,
+            skipped=skipped if numeric_text or not skipped_by_filter else "",
             summary=summary,
             event_dir=event_dir,
+            numeric_summary=numeric_summary,
+            numeric_text=numeric_text,
         )}]
 
     @staticmethod
@@ -1071,7 +1510,11 @@ class TychoAgent(Agent):
                                    event_level: int | None, event_turn: int | None,
                                    summary: str, reused: bool, skipped: str,
                                    signature, frame_hash: str,
-                                   storage_root: str | None = None) -> dict:
+                                   numeric_summary: dict,
+                                   storage_root: str | None = None,
+                                   record_verdicts: bool = True) -> dict:
+        """Save the frames. `record_verdicts` False keeps the classifier's decision and the
+        numeric summary out of the saved event, which the model can read."""
         if not getattr(self, "ws", None):
             return {}
         try:
@@ -1084,7 +1527,8 @@ class TychoAgent(Agent):
                 terminal=terminal,
                 frames=frames,
                 selected_indices=decision.selected_original_indices,
-                decision=decision.to_json(),
+                decision=decision.to_json() if record_verdicts else None,
+                numeric_summary=numeric_summary if record_verdicts else None,
                 summary=summary,
                 reused=reused,
                 skipped=skipped,
@@ -1098,8 +1542,13 @@ class TychoAgent(Agent):
 
     def _animation_evidence_actor_text(self, *, action_label: str, terminal: str, decision,
                                        reused: bool, skipped: str, summary: str,
-                                       event_dir: str) -> str:
+                                       event_dir: str, numeric_summary: dict,
+                                       numeric_text: bool = True) -> str:
         label = "GAME_OVER animation evidence" if terminal == "game_over" else "animation evidence"
+        if not numeric_text:
+            return self._animation_plain_actor_text(
+                label=label, action_label=action_label, decision=decision, reused=reused,
+                skipped=skipped, summary=summary, event_dir=event_dir)
         if summary:
             status = "exact cached summary reused for the same selected keyframes" if reused else "new transient summary produced"
         else:
@@ -1127,7 +1576,53 @@ class TychoAgent(Agent):
                 f"[animation frames] Action {action_label} returned {decision.original_frame_count} frames; "
                 f"selected frames {decision.selected_original_indices}. {status}.{files}\n"
             )
+        # Automatically surface exact numeric detail only when the playable endpoint hides a
+        # real transient or the existing classifier already judged the sequence eventful. Simple
+        # local motion stays on-demand in animation_index(), avoiding blanket animation chatter.
+        show_numeric_summary = bool(
+            decision.surface
+            or (
+                numeric_summary.get("returned_to_start")
+                and int(numeric_summary.get("transient_union_cells", 0) or 0) > 0
+            )
+        )
+        if show_numeric_summary:
+            text += (
+                "Exact CPU animation summary: "
+                f"{numeric_animation_summary_text(numeric_summary)}.\n"
+            )
         return text
+
+    @staticmethod
+    def _animation_plain_actor_text(*, label: str, action_label: str, decision, reused: bool,
+                                    skipped: str, summary: str, event_dir: str) -> str:
+        """Animation notice without harness verdicts: what happened and where to look.
+
+        No category label, no classifier reasons and no numeric statements. A model-written
+        caption, when one exists, is still attached with the frames it was written from.
+        """
+        files = (
+            f" The frames are saved under {event_dir}; load them with "
+            "`wmlib.animation_index()` plus `wmlib.animation_grids(...)`, or read the frame_*.txt/png files."
+            if event_dir else ""
+        )
+        count = decision.original_frame_count
+        if not summary:
+            reason = f" No model-written caption ({skipped})." if skipped else ""
+            return f"[animation frames] Action {action_label} returned {count} frames.{reason}{files}\n"
+        status = (
+            "The caption below was written earlier for the same frames and is reused"
+            if reused else "A caption of these frames was written for this turn"
+        )
+        return (
+            f"[{label}] Action {action_label} returned {count} animation frames. {status}; it "
+            f"covers frames {decision.selected_original_indices}.{files}"
+            "\nHeuristic visual caption generated by a separate LLM from the selected keyframes, "
+            "not from every saved frame and not from the game engine. It can miss or mislabel "
+            "hazards, goals, deaths, and small object interactions; treat saved frames, "
+            "wmlib.animation_index()/animation_grids(), grid/diff, and API state as the evidence:\n"
+            f"{summary.strip()[:1400]}\n"
+        )
 
     @staticmethod
     def _action_label(action: str | None, *, row: int | None = None, col: int | None = None) -> str:
@@ -1139,7 +1634,8 @@ class TychoAgent(Agent):
                                         category: str, original_frame_count: int,
                                         selected_frames: list[int],
                                         reused: bool, skipped: str, summary: str,
-                                        event_dir: str, event_level: int, event_turn: int) -> None:
+                                        event_dir: str, event_level: int, event_turn: int,
+                                        numeric_text: bool = True) -> None:
         """Persist transient animation captions so builder modes can inspect them later."""
         try:
             path = "notes/animation_evidence.md"
@@ -1159,11 +1655,41 @@ class TychoAgent(Agent):
                 f"summary-selected [{selected}]{reuse}{files}: "
                 f"{status}\n"
             )
+            if not numeric_text:
+                # No category label; the keyframe list is given only as the caption's source.
+                caption = (
+                    f"heuristic caption of frames [{selected}]{reuse}, not hard evidence: "
+                    f"{summary.strip()[:700]}"
+                    if summary else "no caption" + (f" ({skipped})" if skipped else "")
+                )
+                entry = (
+                    f"\n- level {event_level}, turn {event_turn}, {terminal}, "
+                    f"{action_label}, {original_frame_count} frames{files}: {caption}\n"
+                )
             self.ws.write_file(path, entry.lstrip() + "\n" + existing.lstrip())
         except Exception:  # noqa: BLE001 - animation notes are auxiliary evidence
             return
 
+    def _animation_summary_instruction(self) -> str:
+        """Summariser instruction that opens the appended user message of the contextual call.
+
+        The contextual call keeps the actor's tool list and system prompt so its request prefix is
+        the actor's own, which means the instruction cannot live in the system prompt there.
+        """
+        return (
+            "[transient side task: animation summary] Pause the game for this one reply. "
+            "Summarize the short ARC-AGI-3 grid animation attached below for the game-playing "
+            "agent. "
+            "Return 1-3 concise sentences. Focus on state-relevant dynamics: camera or viewport "
+            "motion, newly revealed areas, object interactions, hazards, death/game-over effects, "
+            "and whether the intermediate frames explain a jump between playable grids. "
+            "Do not speculate beyond the frames and do not give strategic advice. "
+            "Answer in plain text only: the tools listed for the game stay unavailable in this "
+            "transient side task, so do not call any tool and do not choose an action."
+        )
+
     def _animation_summary_system(self) -> str:
+        """System prompt of the history-free fallback summary call (it shares no actor prefix)."""
         return (
             "You summarize short ARC-AGI-3 grid animations for a game-playing agent. "
             "Return 1-3 concise sentences. Focus on state-relevant dynamics: camera or viewport "
@@ -1204,17 +1730,20 @@ class TychoAgent(Agent):
 
     def _animation_summary_history(self, user_text: str, media_parts: dict | list[dict],
                                    *, strip_history_media: bool = False) -> list[dict]:
-        """Copy actor history unchanged and append the transient animation media.
+        """Copy actor history unchanged and append one user message for the summary call.
 
-        The fast path intentionally preserves the actor prefix byte-for-byte: same tools, same
-        system prompt at the call site, same prior messages. That lets provider/vLLM prefix caches
-        treat the side call as a normal extension of the actor conversation. Multi-image evidence
-        can optionally strip old media from this copied side-call history to stay inside Qwen's image
-        cap while preserving text context and leaving the real actor history untouched.
+        The call site sends this history with the actor's current tool list and system prompt, so
+        tools + system + the copied messages are the actor's own request prefix and a provider or
+        server prefix cache built by the actor's calls is read. `user_text` carries the summariser
+        instruction; it and the keyframe media form the single appended message, which is the only
+        part that is new. The real actor history is never modified. When `strip_history_media` is
+        set and the image cap requires it, old media are stripped from the COPY, oldest message
+        first; the copy then differs from the actor's history from the first stripped message on,
+        and the cache misses beyond that point (see `_animation_summary_own_tail`).
         """
 
-        if any(_has_grid_embeds(msg) for msg in self.history):
-            raise ValueError("contextual animation summary disabled when grid embeds are present")
+        if any(_has_plugin_part(msg) for msg in self.history):
+            raise ValueError("contextual animation summary disabled when plugin parts are present")
         media_list = media_parts if isinstance(media_parts, list) else [media_parts]
         added_images = _content_media_payload_count(media_list)
         if added_images > self.cache_image_cap:
@@ -1234,6 +1763,20 @@ class TychoAgent(Agent):
                 _strip_image(msg)
         hist.append({"role": "user", "content": [{"text": user_text}, *media_list]})
         return hist
+
+    def _animation_summary_own_tail(self, summary_history: list[dict]) -> int:
+        """Trailing messages of a summary history that are not the actor's own prefix.
+
+        Normally 1 (the appended instruction message). When history media were stripped from the
+        copy it also counts every message from the first modified one on, so the cache breakpoint
+        lands on the last message that is still byte-identical to the actor's history.
+        """
+        shared = 0
+        for own, copied in zip(self.history, summary_history):
+            if own != copied:
+                break
+            shared += 1
+        return len(summary_history) - shared
 
     def _animation_summary_png(self, frames, selected_indices: list[int], *,
                                action: str, terminal: str, scale: int | None = None) -> bytes:
@@ -1336,6 +1879,7 @@ class TychoAgent(Agent):
     def _summarize_animation_with_llm(self, frames, decision, *, action: str, terminal: str) -> str:
         system = self._animation_summary_system()
         contextual_error = ""
+        self._animation_summary_unavailable = ""
 
         def _try_contextual(media: str) -> str:
             selected_indices = decision.selected_original_indices
@@ -1344,7 +1888,9 @@ class TychoAgent(Agent):
             elif media == "images":
                 selected_indices = self._animation_summary_image_indices(selected_indices)
             user = (
-                self._animation_summary_user_text(
+                self._animation_summary_instruction()
+                + "\n\n"
+                + self._animation_summary_user_text(
                     decision,
                     action=action,
                     terminal=terminal,
@@ -1372,21 +1918,30 @@ class TychoAgent(Agent):
                 media_parts,
                 strip_history_media=strip_history_media,
             )
+            # Same tool list and system prompt as the actor's conversation, and no tool_choice:
+            # the request prefix is then the actor's own, and the only cache breakpoint goes on
+            # the last message of that prefix (one_shot_tail), so the cached actor conversation
+            # is read and the appended instruction + keyframes are ordinary input.
             reply = chat_tools(
                 summary_history,
-                [],
+                getattr(self, "_active_tools_spec", self._tools_spec),
                 self.cfg,
-                system=system,
+                system=self._sys,
                 max_tokens=self.animation_summary_max_tokens,
-                effort="",
+                effort=self.effort,  # the same effort as the actor's own calls
                 call_type="animation_summary",
                 cache_anchor_index=self._cache_anchor_index(summary_history),
+                one_shot_tail=self._animation_summary_own_tail(summary_history),
             )
             self.calls += 1
             self._note_llm_reply(reply)
+            text = (reply.get("text") or "").strip()
             if reply.get("tool_calls"):
-                raise RuntimeError("animation-summary call returned tool calls")
-            return (reply.get("text") or "").strip()
+                # Never executed and never stored: the summary is simply unavailable.
+                raise _AnimationSummaryUnavailable("summary reply called a tool instead of answering in text")
+            if not text:
+                raise _AnimationSummaryUnavailable("summary reply contained no text")
+            return text
 
         try:
             if self.animation_summary_video_enabled:
@@ -1394,9 +1949,22 @@ class TychoAgent(Agent):
                     if self.animation_summary_video_format == "images":
                         return _try_contextual("images")
                     return _try_contextual("video")
+                except _AnimationSummaryUnavailable:
+                    raise
                 except Exception as e:  # noqa: BLE001
                     contextual_error = f"{self.animation_summary_video_format} {type(e).__name__}: {e}"
             return _try_contextual("contact_sheet")
+        except _AnimationSummaryUnavailable as unavailable:
+            # The model answered, just not with a usable text summary. Do not spend another call
+            # on it: skip this animation and say why in the trace.
+            self._animation_summary_unavailable = str(unavailable)
+            self._turn_animation_summaries.append({
+                "terminal": terminal,
+                "action": action,
+                "category": decision.category,
+                "unavailable": str(unavailable),
+            })
+            return ""
         except Exception as e:  # noqa: BLE001
             if contextual_error:
                 contextual_error = f"{contextual_error}; contact_sheet {type(e).__name__}: {e}"
@@ -1433,7 +2001,7 @@ class TychoAgent(Agent):
                 self.cfg,
                 system=system,
                 max_tokens=self.animation_summary_max_tokens,
-                effort="",
+                effort=self.effort,  # the same effort as the actor's own calls
                 call_type="animation_summary",
             )
             self.calls += 1
@@ -1456,6 +2024,7 @@ class TychoAgent(Agent):
         the reset frame must not be recorded as the result of a modeled transition.
         """
         self._pending_game_over_event = None
+        self._discard_pending_commit()
         self._last_action = None
         self._last_row = None
         self._last_col = None
@@ -1479,6 +2048,22 @@ class TychoAgent(Agent):
         verifier cannot learn a fake "lethal action -> reset frame" transition.
         """
         archived = None
+        # The fatal action was committed from the last frame this attempt showed the actor.
+        pre_fatal_turn = int(getattr(self, "turn_in_level", 0) or 0) - 1
+        # Keep an interrupted multi-action sequence's result (executed k of N, per-step results,
+        # the fatal step) for the next message; discarding first would leave the actor uninformed.
+        # A single committed action is fully described by the GAME_OVER evidence itself.
+        interrupted = getattr(self, "_pending_commit", None)
+        self._game_over_commit_result = None
+        if (
+            interrupted is not None
+            and len(interrupted.get("actions") or []) > 1
+            and int(interrupted.get("next_index", 0) or 0) > 0
+        ):
+            if not interrupted.get("stop_reason"):
+                interrupted["stop_reason"] = "game_over"
+            self._game_over_commit_result = copy.deepcopy(interrupted)
+        self._discard_pending_commit()
         self._last_action = None
         self._last_row = None
         self._last_col = None
@@ -1490,6 +2075,8 @@ class TychoAgent(Agent):
             event = dict(event)
             if archived and archived.get("root"):
                 event["attempt_root"] = archived["root"]
+            if event.get("attempt_turn") is None and pre_fatal_turn >= 0:
+                event["attempt_turn"] = pre_fatal_turn
         self._pending_game_over_event = event
         self.reset_reasoning_chain()
         if getattr(self, "history", None) is not None:
@@ -1497,6 +2084,132 @@ class TychoAgent(Agent):
                 "[harness reset] The previous action caused GAME_OVER. The framework reset this level; "
                 "the next playable frame is a fresh start and must not be treated as the prior action's outcome. "
                 "The GAME_OVER evidence will be attached to the next turn."})
+
+    def note_final_observation(self, latest_frame, available_actions=None) -> None:
+        """Account for a terminal/budget endpoint that has no following decision callback."""
+
+        level_just_completed = int(getattr(latest_frame, "levels_completed", 0) or 0) > int(
+            self.prev_levels_done
+        )
+        self._observe_pending_commit(
+            latest_frame, level_just_completed=level_just_completed
+        )
+        state = str(getattr(latest_frame, "state", "")).replace("GameState.", "").lower()
+        self._stop_pending_commit(state if state in ("win", "game_over") else "harness_boundary")
+
+    def finalize_meta_reflection(
+        self,
+        *,
+        stop_reason: str = "",
+        latest_frame=None,
+    ) -> dict:
+        """Request one development-only reflection in the actor's exact terminal context.
+
+        This call is outside the per-decision tool-step allowance. It still counts toward
+        total calls, token usage, cost, and elapsed wall time. The harness owns the exact output
+        path so the model cannot accidentally write the note elsewhere.
+        """
+
+        if not self.settings.meta_reflect:
+            return {"status": "disabled"}
+        if self._meta_reflection_finalized:
+            return dict(self._meta_reflection_result or {"status": "already_finalized"})
+
+        self._meta_reflection_finalized = True
+        state = str(getattr(latest_frame, "state", "") or "").replace("GameState.", "")
+        levels = int(getattr(latest_frame, "levels_completed", self.prev_levels_done) or 0)
+        prompt = (
+            "Gameplay has ended. Using the exact conversation and workspace state already in "
+            "context, report one or two concrete pieces of harness friction that affected your "
+            "work: a confusing instruction, missing affordance, tool problem, feedback that was "
+            "not actionable, or wasted model work. Do not continue solving the game and do not "
+            "evaluate your score. If nothing caused friction, report '(no friction)'. Call "
+            "record_meta_reflection exactly once with only the concise note content. Gameplay "
+            "and workspace tools are intentionally unavailable in this final turn; do not "
+            "report their absence as friction. "
+            f"Terminal context: stop_reason={stop_reason or 'unknown'}, state={state or 'unknown'}, "
+            f"levels_completed={levels}."
+        )
+        reflection_tool = {
+            "name": "record_meta_reflection",
+            "description": (
+                "Record the actor's concise terminal development feedback. The harness writes it "
+                "to the fixed reflection note path."
+            ),
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "One or two concrete friction observations, or '(no friction)'.",
+                    }
+                },
+                "required": ["content"],
+            },
+        }
+        actor_tools = getattr(self, "_active_tools_spec", self._tools_spec)
+        actor_tool_choice = getattr(self, "_active_tool_choice", None)
+        self.history.append({"role": "user", "content": prompt})
+        self._active_tools_spec = [reflection_tool]
+        self._active_tool_choice = (
+            reflection_tool["name"] if self.cfg.backend == "openai" else None
+        )
+
+        try:
+            reply = self._chat(
+                "terminal_meta_reflection",
+                max_tokens=max(1, min(self.max_tokens, 2048)),
+            )
+            self.calls += 1
+            self._note_llm_reply(reply)
+            calls = reply.get("tool_calls") or []
+            content = ""
+            selected_call = None
+            for call in calls:
+                if call.get("name") == reflection_tool["name"]:
+                    selected_call = call
+                    content = str((call.get("input") or {}).get("content") or "").strip()
+                    break
+            if not content:
+                content = str(reply.get("text") or "").strip()
+            if not content:
+                content = "(no reflection content returned)"
+
+            assistant = {
+                "role": "assistant",
+                "content": reply.get("text", "") if calls else _assistant_history_text(reply),
+                "raw_reasoning": reply.get("raw_reasoning"),
+                "reasoning_items": reply.get("reasoning_items"),
+            }
+            if calls:
+                assistant["tool_calls"] = calls
+            self.history.append(assistant)
+            if selected_call is not None:
+                self.history.append({
+                    "role": "tool",
+                    "results": [{
+                        "id": selected_call.get("id"),
+                        "name": reflection_tool["name"],
+                        "output": "Reflection recorded.",
+                    }],
+                })
+            self.ws.write_file("notes/actor_meta_reflection.md", content + "\n")
+            self._meta_reflection_result = {
+                "status": "recorded",
+                "path": "notes/actor_meta_reflection.md",
+                "used_tool": selected_call is not None,
+            }
+        except Exception as error:  # noqa: BLE001 -- feedback must never change the scored result
+            self._meta_reflection_result = {
+                "status": "error",
+                "error": f"{type(error).__name__}: {error}",
+            }
+            log.warning("terminal meta-reflection failed: %s", error)
+        finally:
+            self._active_tools_spec = actor_tools
+            self._active_tool_choice = actor_tool_choice
+
+        return dict(self._meta_reflection_result)
 
     def _game_over_evidence_parts(self) -> list[dict]:
         """Attach one pending API GAME_OVER event to the next playable reset-frame prompt.
@@ -1518,9 +2231,15 @@ class TychoAgent(Agent):
         death_stem = ev.get("stem") or f"death_{turn:03d}"
         stem = f"level_{lvl}/{death_stem}"
         diff = self.ws.read_file(f"{stem}_diff.txt", max_bytes=2500) if getattr(self, "ws", None) else ""
+        # `turn` is the harness's cumulative per-level action count (it names the evidence files);
+        # the label shown here is the frame of the failed attempt the action was committed from.
+        attempt_turn = ev.get("attempt_turn")
+        where = f"on level {lvl}"
+        if attempt_turn is not None:
+            where += f", committed from the turn {int(attempt_turn)} frame of that attempt"
         text = (
             f"[GAME_OVER evidence] Your previous committed action {action}{rc} caused API GAME_OVER "
-            f"on level {lvl}, turn {turn}. The framework then RESET this same level automatically; "
+            f"{where}. The framework then RESET this same level automatically; "
             "the current frame below is a fresh playable reset state, NOT the direct outcome of that "
             "fatal action.\n\n"
             f"Evidence files: {stem}.json, {stem}_prev.txt, {stem}_next.txt, {stem}_diff.txt.\n"
@@ -1565,8 +2284,7 @@ class TychoAgent(Agent):
         within-turn tool transcript + the assistant turns) down to a SINGLE compact assistant
         message recording the committed action + a one-line reason. This makes the persistent
         history `[system] + committed actions only`, so the prefix is byte-stable turn-to-turn
-        and vLLM's prefix cache reuses it (docs/context-caching-design.md). Lossless wrt what we
-        intend to keep: old grids/images live on disk (agent re-reads via tools) and hypotheses
+        and a server-side prefix cache can reuse it. Lossless wrt what we intend to keep: old grids/images live on disk (agent re-reads via tools) and hypotheses
         in notes/actor_beliefs.md / notes/world_model.md. No-op until there's a prior turn to collapse."""
         h = self.history
         # find the start of the previous turn: the last user message carrying a frame (grid+image)
@@ -1574,7 +2292,7 @@ class TychoAgent(Agent):
         for i in range(len(h) - 1, -1, -1):
             c = h[i].get("content")
             if h[i].get("role") == "user" and isinstance(c, list) and any(
-                    ("image_png" in p or "grid_embeds_part" in p or "text" in p) for p in c):
+                    ("image_png" in p or optional_channels.is_plugin_part(p) or "text" in p) for p in c):
                 start = i
                 break
         if start is None:
@@ -1647,6 +2365,7 @@ class TychoAgent(Agent):
         if (
             self._last_context_compaction_at == (self.level, self.turn_in_level)
             and len(self.history) <= self._last_context_compaction_history_len
+            and self._context_compaction_streak >= 2
         ):
             return False
         self._compact_context_for_emergency(f"context-limit error: {type(e).__name__}: {e}", trace)
@@ -1669,7 +2388,20 @@ class TychoAgent(Agent):
             1,
             self.context_emergency_keep_turns // (2 ** (self._context_compaction_streak - 1)),
         )
-        suffix = self._context_rescue_suffix(keep_turns)
+        recent_tool_feedback = ""
+        if same_position:
+            # A second overflow at the same environment turn means the current
+            # intra-turn tool transcript itself is too large. Keeping one
+            # "frame turn" would still retain every assistant/tool message
+            # after that frame, so escalate to the latest frame alone and a
+            # bounded digest of the newest tool results.
+            latest_frame_msg = self._latest_frame_user_message()
+            suffix = [latest_frame_msg] if latest_frame_msg is not None else []
+            recent_tool_feedback = self._recent_tool_result_digest(
+                self.context_emergency_tool_results
+            )
+        else:
+            suffix = self._context_rescue_suffix(keep_turns)
         if not suffix:
             latest_frame_msg = self._latest_frame_user_message()
             suffix = [latest_frame_msg] if latest_frame_msg is not None else []
@@ -1691,6 +2423,11 @@ class TychoAgent(Agent):
             "Continue from the latest frame in the suffix. If you need older evidence, read it from the "
             "workspace instead of relying on the removed transcript.\n"
         )
+        if recent_tool_feedback:
+            text += (
+                "\nRecent tool feedback before compaction (bounded excerpts):\n"
+                f"{recent_tool_feedback}\n"
+            )
         self.history = [{"role": "user", "content": text}, *suffix]
         self._last_context_compaction_at = (self.level, self.turn_in_level)
         self._last_context_compaction_history_len = len(self.history)
@@ -1767,43 +2504,395 @@ class TychoAgent(Agent):
                     return "\n".join(reversed(chunks))
         return "\n".join(reversed(chunks))
 
-    def _run_until_action(self, available_actions):
+    def _observe_pending_commit(self, latest_frame, *, level_just_completed: bool) -> None:
+        """Consume the result of the last emitted primitive into the active commitment."""
+
+        commit = getattr(self, "_pending_commit", None)
+        if not commit:
+            return
+        action_index = len(commit.get("observations") or [])
+        if action_index >= int(commit.get("next_index", 0)):
+            return
+        frames = latest_frame.frame
+        if frames is None or not len(frames):
+            self._stop_pending_commit("missing_observation")
+            return
+        state = str(latest_frame.state).replace("GameState.", "")
+        observed_outcome = action_outcome_label(state, level_just_completed=level_just_completed)
+        # The grid EVERY commitment guard below is graded against (world-model, sparse, transition).
+        endpoint = action_endpoint_grid(
+            frames, outcome=observed_outcome, state=state,
+            level_just_completed=level_just_completed,
+        )
+        action = commit["actions"][action_index]
+        guard_type = commit["guard"]
+        if guard_type == "world_model":
+            try:
+                guard = evaluate_world_model_prediction(
+                    self.ws.dir,
+                    artifact_stem=commit["prediction_artifact"],
+                    action_index=action_index,
+                    observed=endpoint,
+                    observed_outcome=observed_outcome,
+                )
+            except Exception as exc:  # noqa: BLE001 - a broken guard must stop, never downgrade
+                guard = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        elif guard_type == "sparse":
+            guard = evaluate_sparse_prediction(
+                action["expect"],
+                endpoint,
+                before=getattr(self.ws, "prev_grid", None),
+            )
+        else:
+            guard = {"ok": True}
+
+        animation = {}
+        if len(frames) > 1:
+            try:
+                decision = analyze_frame_sequence(frames, self._animation_evidence_config)
+                animation = {
+                    "surface": decision.surface,
+                    "category": decision.category,
+                    "original_frame_count": decision.original_frame_count,
+                    "unique_frame_count": decision.unique_frame_count,
+                }
+            except Exception as exc:  # noqa: BLE001 - auxiliary diagnostics do not hide the frame
+                animation = {"error": f"{type(exc).__name__}: {exc}"}
+        observation = {
+            "index": action_index,
+            "action": action["action"],
+            "row": action.get("row"),
+            "col": action.get("col"),
+            "outcome": observed_outcome,
+            "delta": compact_grid_delta(getattr(self.ws, "prev_grid", None), endpoint),
+            "guard": guard,
+            "animation": animation,
+        }
+        commit.setdefault("observations", []).append(observation)
+        if not guard.get("ok"):
+            self._stop_pending_commit(f"{guard_type}_mismatch")
+        elif observed_outcome != "ongoing":
+            self._stop_pending_commit(observed_outcome)
+        elif commit.get("stop_on_eventful_transient") and animation.get("surface"):
+            self._stop_pending_commit("eventful_transient")
+        elif action_index + 1 >= len(commit["actions"]):
+            self._stop_pending_commit("sequence_complete")
+
+    def _close_level_completing_commit(self) -> str:
+        """Record the level-completing sequence in the completed level's transcript.
+
+        Returns the one-line note for the next level's first message ("" when no sequence was
+        pending). Execution is untouched: the sequence already stopped at the completing action.
+        """
+        commit = getattr(self, "_pending_commit", None)
+        if commit is None:
+            return ""
+        if not commit.get("stop_reason"):
+            commit["stop_reason"] = "level_complete"
+        if getattr(self, "history", None) is not None:
+            self.history.append({"role": "user", "content": macro_result_text(commit)})
+        self._completed_commit_result = copy.deepcopy(commit)
+        note = previous_level_commit_note(commit, level=self.level)
+        self._discard_pending_commit()
+        return note
+
+    def _game_over_commit_result_text(self) -> str:
+        """Result text of the sequence a GAME_OVER interrupted, consumed once."""
+        commit = getattr(self, "_game_over_commit_result", None)
+        if not commit:
+            return ""
+        self._game_over_commit_result = None
+        self._completed_commit_result = copy.deepcopy(commit)
+        return game_over_sequence_result_text(commit)
+
+    def _stop_pending_commit(self, reason: str) -> None:
+        commit = getattr(self, "_pending_commit", None)
+        if commit is not None and not commit.get("stop_reason"):
+            commit["stop_reason"] = reason
+            if reason == "world_model_mismatch" and self._world_model_is_seed():
+                # The guard compared against a model nobody has written yet; say so in the result.
+                commit["model_note"] = (
+                    SEED_MODEL_NOTE
+                    if getattr(getattr(self, "_mode_spec", None), "actor_writes_wm", True)
+                    else "world_model.py is still the unedited seed template; the builder has "
+                         "not written a model yet."
+                )
+
+    def _world_model_is_seed(self) -> bool:
+        """True while world_model.py is the untouched seed template. Never raises."""
+        try:
+            return bool(self.ws.world_model_is_seed())
+        except Exception:  # noqa: BLE001 - advisory wording only
+            return False
+
+    def _discard_pending_commit(self) -> None:
+        commit = getattr(self, "_pending_commit", None)
+        artifact = commit.get("prediction_artifact") if commit else None
+        if artifact and getattr(self, "ws", None) is not None:
+            for suffix in (".json", ".npz"):
+                try:
+                    (self.ws.dir / f"{artifact}{suffix}").unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._pending_commit = None
+
+    def _emit_pending_choice(self) -> ActionChoice:
+        commit = getattr(self, "_pending_commit", None)
+        if not commit or not self._has_pending_commit_actions() or commit.get("stop_reason"):
+            raise RuntimeError("no executable committed action remains")
+        index = int(commit["next_index"])
+        action = commit["actions"][index]
+        commit["next_index"] = index + 1
+        choice = self._to_choice(action, [GameAction[name] for name in self._current_available_actions])
+        choice.reasoning = {
+            **(choice.reasoning or {}),
+            "decision_id": commit["id"],
+            "commit_id": commit["id"],
+            "commit_index": index,
+            "commit_length": len(commit["actions"]),
+            "commit_guard": commit["guard"],
+            "queued_action": index > 0,
+            "commit_observations": copy.deepcopy(commit.get("observations") or []),
+        }
+        return choice
+
+    def _prepare_commit_actions(self, call: dict, available_actions) \
+            -> tuple[ActionChoice | None, dict | None, str]:
+        """Validate, optionally compile model predictions, then emit the first primitive."""
+
+        args = call.get("input", {})
+        # Old singular traces and test doubles remain readable during migration. The model-facing
+        # schema and prompts expose only commit_actions.
+        if canonical(call.get("name", "")) == "commit_actions" and "actions" not in args \
+                and "action" in args:
+            args = {"actions": [args], "guard": {"type": "none"}}
+        normalized, error = validate_commit_request(
+            args,
+            available=[a.name for a in available_actions],
+            last_control=getattr(self, "_last_committed_control", None),
+            world_model_enabled=self._mode_spec.wm_variant != "none",
+        )
+        if error:
+            return None, None, error
+        self._commit_sequence += 1
+        commit_id = f"commit_{self._commit_sequence:05d}"
+        commit = {
+            "id": commit_id,
+            **normalized,
+            "next_index": 0,
+            "observations": [],
+            "stop_reason": None,
+            "start_level": self.level,
+            "start_turn": self.turn_in_level,
+        }
+        if commit["guard"] == "world_model":
+            artifact = f".tycho_commits/{commit_id}"
+            source = world_model_compile_source(commit["actions"], artifact)
+            output = self.exec._run_python(source, timeout=20)
+            metadata = self.ws.dir / f"{artifact}.json"
+            arrays = self.ws.dir / f"{artifact}.npz"
+            if "commit predictions ready" not in output or not metadata.exists() or not arrays.exists():
+                return None, None, (
+                    "Invalid commit_actions: world_model guard could not compile predictions for "
+                    f"the full sequence. No action was committed. Sandbox result: {_clip_trace(output, 1800)}"
+                )
+            commit["prediction_artifact"] = artifact
+            model_path = self.ws.dir / "world_model.py"
+            if model_path.exists():
+                commit["world_model_sha256"] = hashlib.sha256(model_path.read_bytes()).hexdigest()
+        self._pending_commit = commit
+        choice = self._emit_pending_choice()
+        trace_args = {
+            "actions": copy.deepcopy(commit["actions"]),
+            "guard": {
+                "type": commit["guard"],
+                "stop_on_eventful_transient": commit["stop_on_eventful_transient"],
+            },
+            "commit_id": commit_id,
+        }
+        return choice, trace_args, ""
+
+    def _append_soft_action_reminder(
+        self,
+        trace: list[dict],
+        *,
+        action_instruction: str,
+    ) -> None:
+        allowance = "usual per-turn tool-step allowance"
+        content = (
+            f"The {allowance} is exhausted. Keep your normal reasoning effort and all tools "
+            "available, but spend further analysis only on evidence that can change the next "
+            f"control. {action_instruction} No fallback environment action will be chosen for you."
+        )
+        self.history.append({"role": "user", "content": content})
+        trace.append({
+            "text": "soft action reminder issued; normal reasoning and tools remain available",
+            "allowance": allowance,
+        })
+
+    def _raise_without_model_action(self, trace: list[dict], *, interface: str) -> None:
+        """Stop the trajectory instead of fabricating an unreasoned scored control."""
+
+        if self.calls >= self.max_calls:
+            reason = "whole-game LLM-call limit"
+            self._done_reason = "llm_call_limit_without_action"
+        else:
+            reason = "actor loop ended"
+            self._done_reason = "actor_loop_without_action"
+        self._last_tool_trace = list(trace)
+        raise RuntimeError(
+            f"No model-authored environment action before the {reason}; refusing to inject a "
+            f"fallback action through {interface}."
+        )
+
+    _TEXT_ONLY_ESCALATE_AFTER = 3
+
+    def _max_text_only_replies(self) -> int:
+        """Consecutive tool-less replies allowed in one decision before the action tool is forced (0 = off)."""
+        try:
+            return max(0, int(getattr(self.settings, "max_text_only_replies", 8)))
+        except (TypeError, ValueError):
+            return 8
+
+    def _text_only_reply_nudge(self, count: int, trace: list[dict], *, action_tool: str) -> bool:
+        """Answer a reply that carried no tool call; True when the reply limit was just reached.
+
+        A reply without a tool call executes nothing, so answering it with the same nudge forever
+        lets one decision absorb thousands of calls. The nudge therefore escalates: the ordinary
+        wording for the first replies, an explicit statement from the third, and at the configured
+        limit a final notice after which the caller forces the action tool. `count` is the number
+        of consecutive tool-less replies in this decision, including the one being answered.
+        """
+        limit = self._max_text_only_replies()
+        reset_hint = "commit RESET alone with guard `none` to restart the current level attempt"
+        if limit and count == limit:
+            content = (
+                f"[harness] {count} consecutive replies contained no tool call, which is the limit "
+                f"for one decision. Your next reply must be a `{action_tool}` call"
+                ": choose the best-supported control with the evidence you already have, or, if "
+                f"you believe the current position is unwinnable, {reset_hint}."
+            )
+        elif count >= self._TEXT_ONLY_ESCALATE_AFTER:
+            content = (
+                f"[harness] Your last {count} replies contained no tool call. Prose-only replies do "
+                "not advance the game: nothing is executed and no new observation arrives until "
+                "you call a tool. Call a tool in your next reply: "
+                "a workspace tool to investigate, or `commit_actions` to act"
+                f". If you believe the current position is unwinnable, {reset_hint}."
+            )
+        else:
+            content = "Use a tool to investigate, or commit controls with commit_actions."
+        self.history.append({"role": "user", "content": content})
+        if not (limit and count == limit):
+            return False
+        trace.append({"text": "text-only reply limit reached; forcing the action tool next",
+                      "text_only_replies": count, "limit": limit})
+        self.token_stats["decision_text_only_limits"] = int(self.token_stats.get("decision_text_only_limits", 0)) + 1
+        return True
+
+    def _flavored_tool_name(self, canonical_name: str) -> str | None:
+        """The model-facing name of a canonical tool in the active tool spec (for tool_choice)."""
+        for spec in (getattr(self, "_active_tools_spec", None) or self._tools_spec or []):
+            if canonical(spec.get("name", "")) == canonical_name:
+                return spec.get("name")
+        return None
+
+    def _random_commit_call(self, available_actions, trace: list[dict]) -> dict:
+        """A random legal control, so a decision cannot absorb calls without end.
+
+        Only reached when the model kept replying without a tool call and then ignored a forced
+        tool call as well. Prefers a non-click control; a click gets a random cell. Counted in
+        token_stats for the report.
+        """
+        names = [getattr(a, "name", str(a)) for a in (available_actions or [])] or ["ACTION1"]
+        non_click = [n for n in names if n != "ACTION6" and n != "RESET"] or [n for n in names if n != "RESET"] or names
+        pick = random.choice(non_click)
+        item = {"action": pick}
+        if pick == "ACTION6":
+            item.update({"row": random.randrange(64), "col": random.randrange(64)})
+        trace.append({"text": "no commit after a forced call; random legal control",
+                      "action": item})
+        self.token_stats["decision_random_fallbacks"] = int(self.token_stats.get("decision_random_fallbacks", 0)) + 1
+        return {"id": "harness-random-fallback", "name": self._flavored_tool_name("commit_actions") or "commit_actions",
+                "input": {"actions": [item], "guard": {"type": "none"}}}
+
+    def _run_until_commit(self, available_actions):
         trace = []
         steps = 0
-        extra_redecide = False
-        defer_extra_used = False
-        while steps < self.max_tool_steps or extra_redecide:
-            if extra_redecide:
-                extra_redecide = False
-            else:
-                steps += 1
+        soft_reminder_issued = False
+        # Set once the text-only reply limit is reached: the next call forces the action tool
+        # (forced_step == 3) and a random legal control follows if that is ignored too.
+        commit_only = False
+        forced_step = 0
+        text_only_replies = 0
+        while True:
+            if commit_only:
+                forced_step += 1
+                if forced_step == 3:
+                    # force the action tool (reasoning still allowed)
+                    self._active_tool_choice = self._flavored_tool_name('commit_actions')
+                    trace.append({"text": "text-only reply limit reached; forcing the action tool"})
+                    self.token_stats["decision_forced_commits"] = int(self.token_stats.get("decision_forced_commits", 0)) + 1
+            # The tool-step allowance is a soft latency signal: calls beyond it keep the actor's
+            # normal reasoning effort and complete tool surface.
+            if not soft_reminder_issued and steps >= self.max_tool_steps:
+                self._append_soft_action_reminder(
+                    trace,
+                    action_instruction=(
+                        "When ready, use commit_actions for the smallest evidence-supported "
+                        "control or control sequence."
+                    ),
+                )
+                soft_reminder_issued = True
             if self.calls >= self.max_calls:
                 break
+            steps += 1
             # Optional aggressive trimming before each intra-turn call. This bounds long tool loops,
             # but can also remove probe context before the model reasons over it.
             if self.context_mode == "tail_evict" and self.evict_each_llm_call:
                 self._cache_mode_evict_if_needed()
             self._prepare_context_before_call(trace)
+            synthetic = False
+            if commit_only and forced_step > 3:
+                # random legal control instead of an endless decision or a dead game
+                reply = {"text": "", "tool_calls": [self._random_commit_call(available_actions, trace)]}
+                synthetic = True
             try:
-                reply = self._chat("freeform")
+                if not synthetic:
+                    reply = self._chat("freeform")
             except Exception as e:  # noqa: BLE001
+                if commit_only and forced_step >= 3:
+                    # the backend does not support a forced tool choice:
+                    # fall through to the random legal control instead of ending the game
+                    self._active_tool_choice = None
+                    trace.append({"text": "forced commit call failed; falling back to a random legal control",
+                                  "error": type(e).__name__})
+                    self.token_stats["decision_forced_commit_errors"] = int(self.token_stats.get("decision_forced_commit_errors", 0)) + 1
+                    continue
                 if self._recover_from_context_error(e, trace):
                     continue
                 raise
-            self.calls += 1
-            self._note_llm_reply(reply)
+            if commit_only:
+                self._active_tool_choice = None  # a forced choice applies to one call only
+            if not synthetic:
+                self.calls += 1
+                self._note_llm_reply(reply)
             calls = reply.get("tool_calls") or []
+            # after the limit one overflow retry at twice the response cap is allowed even if the
+            # config disables length retries: the commit call may reason a little longer
+            retry_cap = max(self.retry_max_tokens, 2 * self.max_tokens) if commit_only else self.retry_max_tokens
             if (not calls and self._is_length_stop(reply)
-                    and self.retry_max_tokens > self.max_tokens
+                    and retry_cap > self.max_tokens
                     and self.calls < self.max_calls):
                 trace.append({"text": "length stop without tool call; retrying with larger max_tokens",
-                              "max_tokens": self.retry_max_tokens})
+                              "max_tokens": retry_cap})
                 # Retry the original visible prompt rather than chaining from an incomplete
-                # response with no newly appended input. Some Responses gateways reject an empty
+                # response with no newly appended input. Some endpoints reject an empty
                 # continuation; others merely continue the truncated answer instead of re-deciding.
                 self.reset_reasoning_chain()
+                steps += 1
                 try:
-                    reply = self._chat("freeform_retry", max_tokens=self.retry_max_tokens)
+                    reply = self._chat("freeform_retry", max_tokens=retry_cap)
                 except Exception as e:  # noqa: BLE001
                     if self._recover_from_context_error(e, trace):
                         continue
@@ -1813,26 +2902,32 @@ class TychoAgent(Agent):
                 calls = reply.get("tool_calls") or []
             if not calls:
                 # model emitted only text — nudge it to use a tool / commit an action
-                self.history.append({"role": "assistant", "content": reply.get("text", ""),
+                self.history.append({"role": "assistant", "content": _assistant_history_text(reply),
                                      "raw_reasoning": reply.get("raw_reasoning"),
                                      "reasoning_items": reply.get("reasoning_items")})
-                self.history.append({"role": "user", "content":
-                    "Use a tool to investigate, or commit a move with take_action."})
                 trace.append({"text": _clip_trace(reply.get("text", ""))})
+                text_only_replies += 1
+                if (self._text_only_reply_nudge(text_only_replies, trace, action_tool="commit_actions")
+                        and not commit_only):
+                    # the next call forces commit_actions, and a random legal control follows
+                    # if that is ignored too
+                    commit_only = True
+                    forced_step = 2
                 continue
+            text_only_replies = 0
             self.history.append({"role": "assistant", "content": reply.get("text", ""),
                                  "tool_calls": calls, "raw_reasoning": reply.get("raw_reasoning"),
                                  "reasoning_items": reply.get("reasoning_items")})
-            # Execute ALL calls and answer EVERY toolUse id in one toolResult message
+            # Execute ALL calls and answer EVERY tool-call id in one tool-result message
             # (parallel tool use is common — leaving a sibling id unanswered desyncs the
-            # API). take_action gets a synthetic ack and ENDS the turn. Names are flavored
+            # API). commit_actions gets a synthetic ack and ENDS deliberation. Names are flavored
             # per model, so match on the CANONICAL name.
-            act_call = next((c for c in calls if canonical(c["name"]) == "take_action"), None)
+            action_calls = [c for c in calls if canonical(c["name"]) == "commit_actions"]
+            act_call = action_calls[0] if action_calls else None
             # If the SAME batch also invokes the builder, the builder's report can't be allowed to
             # influence this action (it's already chosen). Native-parallel-tool models emit both at
-            # once; committing the stale same-batch action would blunt orchestrator mode (observed:
-            # builder recommended ACTION2, committed action was the same-batch ACTION1). So when both
-            # are present, run the builder, return its report, and DEFER the action — the actor
+            # once; committing the stale same-batch action would ignore the report it asked for.
+            # So when both are present, run the builder, return its report, and DEFER the action — the actor
             # re-decides next iteration WITH the report in hand. Same for world_model edits and
             # planner runs: their feedback is precisely what should inform the next action.
             builder_in_batch = self._orchestrator and any(canonical(c["name"]) == "invoke_builder" for c in calls)
@@ -1841,10 +2936,14 @@ class TychoAgent(Agent):
             action_choice = None
             action_trace_args = None
             invalid_action_msg = ""
-            if act_call is not None:
-                action_choice, action_trace_args, invalid_action_msg = self._prepare_take_action(
-                    act_call.get("input", {}), available_actions
+            if len(action_calls) > 1:
+                invalid_action_msg = (
+                    "Invalid commit_actions: submit exactly one commit_actions tool call per "
+                    "decision. No action was committed."
                 )
+            elif act_call is not None:
+                action_choice, action_trace_args, invalid_action_msg = self._prepare_commit_actions(
+                    act_call, available_actions)
             defer_action = (
                 act_call is not None
                 and not invalid_action_msg
@@ -1853,7 +2952,7 @@ class TychoAgent(Agent):
             results = []
             for c in calls:
                 cn = canonical(c["name"])
-                if cn == "take_action":
+                if cn == "commit_actions":
                     if invalid_action_msg:
                         out = invalid_action_msg
                     elif builder_in_batch:
@@ -1866,9 +2965,10 @@ class TychoAgent(Agent):
                                     "output": (
                                         out if invalid_action_msg else
                                         (f"{why}, so the action is NOT committed — read the "
-                                         "tool feedback below, then take_action again."
+                                         "tool feedback below, then call commit_actions again."
                                          if defer_action else
-                                         "Action committed. The resulting frame is shown next.")
+                                         "Action sequence committed. Its aggregate result is shown "
+                                         "after completion or guard interruption.")
                                     )})
                 elif cn == "set_verbosity":
                     # agent-steered context control: it picks full/diff/none for the frame text
@@ -1895,87 +2995,42 @@ class TychoAgent(Agent):
                 else:
                     out = self.exec.execute(c["name"], c["input"])
                     results.append({"id": c["id"], "name": c["name"], "output": out})
-                    trace.append({"tool": cn, "args": c["input"], "result": _clip_trace(out)})
+                    trace_item = {
+                        "tool": cn,
+                        "args": c["input"],
+                        "result": _clip_trace(out),
+                        "duration_ms": getattr(self.exec, "last_duration_ms", None),
+                    }
+                    trace.append(trace_item)
+            if act_call is not None and not invalid_action_msg and not defer_action:
+                # Sibling calls ran against the pre-commit state. Say so on each result: the
+                # sequence result follows them in the transcript and they would otherwise read
+                # as observations of the state the committed actions produced.
+                label = self._pre_commit_sibling_label()
+                for result in results:
+                    if canonical(result["name"]) != "commit_actions":
+                        result["output"] = f"{label}\n{result['output']}"
             self.history.append({"role": "tool", "results": results})  # CLOSE the turn, always
             if act_call is not None and invalid_action_msg:
-                trace.append({"tool": "take_action", "args": act_call.get("input", {}),
+                trace.append({"tool": "commit_actions", "args": act_call.get("input", {}),
                               "invalid": True, "result": invalid_action_msg})
                 continue
             if act_call is not None and not defer_action:
-                trace.append({"tool": "take_action", "args": action_trace_args, "committed": True})
+                trace.append({"tool": "commit_actions", "args": action_trace_args, "committed": True})
                 return action_choice, trace
             if defer_action:
-                trace.append({"tool": "take_action", "args": act_call["input"], "deferred": True})
-                if steps >= self.max_tool_steps and not defer_extra_used and self.calls < self.max_calls:
-                    # The deferral only helps if the actor gets to see the builder report and re-decide.
-                    # Grant one extra LLM turn at the cap for that re-decision; do not commit the stale
-                    # same-batch action we explicitly told the model was not committed.
-                    extra_redecide = True
-                    defer_extra_used = True
-        if self.calls < self.max_calls:
-            self.history.append({"role": "user", "content":
-                "You have reached the per-turn tool-step cap without committing an action. "
-                "Choose now: respond with exactly one take_action call. Do not run analysis tools, "
-                "do not edit files, and do not call the planner in this final commit pass."})
-            try:
-                reply = self._chat("freeform_commit")
-            except Exception as e:  # noqa: BLE001
-                if self._recover_from_context_error(e, trace):
-                    reply = self._chat("freeform_commit")
-                else:
-                    raise
-            self.calls += 1
-            self._note_llm_reply(reply)
-            calls = reply.get("tool_calls") or []
-            self.history.append({"role": "assistant", "content": reply.get("text", ""),
-                                 "tool_calls": calls or None,
-                                 "raw_reasoning": reply.get("raw_reasoning"),
-                                 "reasoning_items": reply.get("reasoning_items")})
-            if calls:
-                act_call = next((c for c in calls if canonical(c["name"]) == "take_action"), None)
-                action_choice = None
-                action_trace_args = None
-                invalid_action_msg = ""
-                if act_call is not None:
-                    action_choice, action_trace_args, invalid_action_msg = self._prepare_take_action(
-                        act_call.get("input", {}), available_actions
-                    )
-                results = []
-                for c in calls:
-                    cn = canonical(c["name"])
-                    if c is act_call:
-                        results.append({"id": c["id"], "name": c["name"],
-                                        "output": (
-                                            invalid_action_msg
-                                            or "Action committed. The resulting frame is shown next."
-                                        )})
-                    else:
-                        results.append({"id": c["id"], "name": c["name"],
-                                        "output": "(skip — final commit pass only accepts take_action)"})
-                        trace.append({"tool": cn, "args": c.get("input", {}), "skipped": "final_commit"})
-                self.history.append({"role": "tool", "results": results})
-                if act_call is not None and invalid_action_msg:
-                    trace.append({"tool": "take_action", "args": act_call.get("input", {}),
-                                  "invalid": True, "final_commit": True,
-                                  "result": invalid_action_msg})
-                elif act_call is not None:
-                    trace.append({"tool": "take_action", "args": action_trace_args,
-                                  "committed": True, "final_commit": True})
-                    return action_choice, trace
-            else:
-                trace.append({"text": "final commit pass produced no tool call"})
-        # Cap hit without an action. Prefer a non-RESET, non-click legal action because RESET
-        # restarts the attempt and ACTION6 requires a target; only click-only frames keep the
-        # historical center fallback.
-        non_reset_actions = [x for x in available_actions if x != GameAction.RESET]
-        a = next((x for x in non_reset_actions if x != GameAction.ACTION6), None)
-        if a is None:
-            a = non_reset_actions[0] if non_reset_actions else (
-                available_actions[0] if available_actions else GameAction.ACTION1
-            )
-        if a == GameAction.ACTION6:
-            return ActionChoice(a, x=32, y=32, reasoning={"src": "default (click-only tool cap)"}), trace
-        return ActionChoice(a, reasoning={"src": "default (tool cap)"}), trace
+                # _prepare_commit_actions created a queue before same-batch deferral was known.
+                # Cancel it atomically because no primitive has reached the engine.
+                self._discard_pending_commit()
+                trace.append({"tool": "commit_actions", "args": act_call["input"], "deferred": True})
+        self._raise_without_model_action(trace, interface="commit_actions")
+
+    def _pre_commit_sibling_label(self) -> str:
+        """Prefix for a tool result produced in the same reply as an accepted commit_actions."""
+        return (
+            "[ran BEFORE the actions committed in this reply: state at level "
+            f"{self.level}, turn {self.turn_in_level}]"
+        )
 
     def _prepare_take_action(self, args: dict, available_actions) -> tuple[ActionChoice | None, dict | None, str]:
         by_name = {a.name: a for a in available_actions}
@@ -2121,7 +3176,7 @@ class TychoAgent(Agent):
                 "disk / readable via run_python.")
 
     def _tools_with_available_actions(self, available: list[str]) -> list[dict]:
-        """Constrain take_action to controls legal on the current frame.
+        """Constrain every commit_actions item to controls legal on the current frame.
 
         The turn header already exposes this set. Encoding the same fact in the tool schema prevents
         malformed free-form action strings from consuming another model call before validation.
@@ -2130,8 +3185,9 @@ class TychoAgent(Agent):
             return self._tools_spec
         specs = copy.deepcopy(self._tools_spec)
         for spec in specs:
-            if canonical(spec.get("name", "")) == "take_action":
-                spec["schema"]["properties"]["action"]["enum"] = list(available)
+            if canonical(spec.get("name", "")) == "commit_actions":
+                item = spec["schema"]["properties"]["actions"]["items"]
+                item["properties"]["action"]["enum"] = list(available)
                 break
         return specs
 
@@ -2148,11 +3204,20 @@ class TychoAgent(Agent):
             col = int(cv) if isinstance(cv, (int, float)) else 32
             crow, ccol = max(0, min(63, row)), max(0, min(63, col))
             return ActionChoice(act, x=ccol, y=crow,
-                                reasoning={"src": "take_action", "row": crow, "col": ccol})
-        return ActionChoice(act, reasoning={"src": "take_action"})
+                                reasoning={"src": "commit_actions", "row": crow, "col": ccol})
+        return ActionChoice(act, reasoning={"src": "commit_actions"})
 
-    def _frame_message(self, grid, state, avail, frame_boundary: str | None) -> str:
-        gt = grid_text([list(map(int, row)) for row in grid])  # inline, space-separated (#9/#16)
+    def _frame_message(
+        self,
+        grid,
+        state,
+        avail,
+        frame_boundary: str | None,
+        *,
+        completed_commit: dict | None = None,
+        image_attached: bool = False,
+    ) -> str:
+        gt = grid_text([list(map(int, row)) for row in grid])  # inline, space-separated
         ld = f"level_{self.level}"
         header = (
             f"=== Level {self.level}, turn {self.turn_in_level} "
@@ -2164,13 +3229,29 @@ class TychoAgent(Agent):
         else:
             diff = self.ws.read_file(
                 f"{ld}/diff_{self.turn_in_level-1:03d}_{self.turn_in_level:03d}.txt", max_bytes=2500)
-        # No-op feedback (#1): the harness diff is the literal "no cells changed" when nothing moved;
+        # No-op feedback: the harness diff is the literal "no cells changed" when nothing moved;
         # the template surfaces that as an explicit one-liner (always, even with diff off) so the agent
         # doesn't keep firing a no-op action; the verbose cell-change list respects show_diff.
         no_op = bool(diff) and diff.strip().startswith("no cells changed")
+        completed_observations = (
+            list(completed_commit.get("observations") or [])
+            if completed_commit else []
+        )
+        completed_sequence_length = (
+            len(completed_observations)
+            if len(completed_observations) > 1 else 0
+        )
         prompt_diff = diff
         if diff and not no_op and getattr(self, "diff_mode", "on") == "summary":
             prompt_diff = diff.splitlines()[0]
+        no_op_repeats = 0
+        if no_op and getattr(self, "_last_action", None):
+            tally = getattr(self, "_noop_tally", None)
+            if tally is None:
+                tally = self._noop_tally = {}
+            key = (self.level, str(self._last_action))
+            tally[key] = tally.get(key, 0) + 1
+            no_op_repeats = tally[key]
         plan_hint = None
         if self._mode_spec.wm_variant != "none":
             plan_hint = self.ws.validated_plan_hint(
@@ -2185,8 +3266,17 @@ class TychoAgent(Agent):
             "actor.user", header=header, level=self.level, turn_in_level=self.turn_in_level,
             frame_boundary=frame_boundary, ld=ld, grid_text=gt,
             wm_variant=self._mode_spec.wm_variant,
-            show_grid=self.show_grid, show_diff=self.show_diff, vision=self.vision,
+            wm_is_seed=(
+                frame_boundary == "level_start"
+                and bool(getattr(self._mode_spec, "actor_writes_wm", False))
+                and self._world_model_is_seed()
+            ),
+            show_grid=self.show_grid, show_diff=self.show_diff,
+            image_attached=image_attached,
+            png_saved=(self.ws.dir / ld / f"turn_{self.turn_in_level:03d}.png").is_file(),
             diff=prompt_diff, no_op=no_op, last_action=getattr(self, "_last_action", None),
+            no_op_repeats=no_op_repeats,
+            completed_sequence_length=completed_sequence_length,
             plan_hint=plan_hint,
             turn3=f"{self.turn_in_level:03d}")
 
@@ -2195,34 +3285,34 @@ class TychoAgent(Agent):
         'input length exceeds maximum context'). Two heavy, accumulating payloads:
           - the 64x64 hex GRID text (~4KB) we inject each turn,
           - the rendered PNG IMAGE (~280 vision tokens each — invisible to a text-length
-            check, the bug that overflowed Gemma at ~turn 100).
+            check).
         Keep both only for the most recent `grid_keep` turns; elide older ones to a
         text breadcrumb (the frames stay on disk — the agent re-reads them by tool).
         Images are the dominant cost, so we elide by IMAGE recency, not text size."""
-        # The H017 grid-embeds block is ~57MB; keeping >1 in the conversation blows past
-        # vLLM's request-body limit ("Invalid HTTP request"). Strip it from EVERY turn but
-        # the most recent, regardless of grid_keep (the grid is on disk + in the text channel).
-        emb_idx = [i for i, m in enumerate(self.history) if _has_grid_embeds(m)]
-        for i in emb_idx[:-1]:
-            _strip_grid_embeds(self.history[i])
+        # Plugin parts can be large request-body payloads. Strip them from EVERY turn but the
+        # most recent, regardless of grid_keep (the grid is on disk + in the text channel).
+        part_idx = [i for i, m in enumerate(self.history) if _has_plugin_part(m)]
+        for i in part_idx[:-1]:
+            _strip_plugin_parts(self.history[i])
         img_idx = [i for i, m in enumerate(self.history) if _has_image(m)]
-        for i in img_idx[:-self.grid_keep] if len(img_idx) > self.grid_keep else []:
+        gk = int(self.grid_keep)
+        for i in img_idx[:-gk] if len(img_idx) > gk else []:
             _strip_image(self.history[i])
         # also elide large hex-text frame/diff messages older than grid_keep
         big = [i for i, m in enumerate(self.history) if _is_elidable_text_block(m)]
-        for i in big[:-self.grid_keep] if len(big) > self.grid_keep else []:
+        for i in big[:-gk] if len(big) > gk else []:
             _elide_text(self.history[i])
         self._truncate_old_reasoning()
 
     def _truncate_old_reasoning(self):
         """Bound replayable provider reasoning carried in the client transcript.
 
-        Anthropic ``raw_reasoning`` measured 76-88% of retained tokens in long games; GPT's opaque
-        ``reasoning_items`` are similarly replayed on every stateless Responses call. Keep either form
-        only on the most recent ``reasoning_keep`` assistant turns. ``keep>=1`` preserves the active
-        tool cycle's signature/item-ordering requirement.
+        Signed ``raw_reasoning`` blocks dominate the retained tokens of a long game; open-weight
+        thinking text and opaque ``reasoning_items`` are also replayed on stateless calls. Keep
+        either form only on the most recent ``reasoning_keep`` assistant turns. ``keep>=1`` preserves the
+        active tool cycle's signature/item-ordering requirement.
         """
-        keep = max(1, self.reasoning_keep)
+        keep = max(1, int(self.reasoning_keep))
         idx = [i for i, m in enumerate(self.history) if _has_reasoning(m)]
         for i in (idx[:-keep] if len(idx) > keep else []):
             _strip_reasoning(self.history[i])
@@ -2266,19 +3356,19 @@ class TychoAgent(Agent):
     def _cache_mode_evict_if_needed(self):
         """Cache-preserving context mode.
 
-        Keep text/tool history append-only so vLLM can reuse the stable prefix. Only heavy
-        image/prompt-embed payloads are evicted, and only in batches once the count crosses a
+        Keep text/tool history append-only so a prefix cache can reuse the stable prefix. Only
+        heavy image/plugin payloads are evicted, and only in batches once the count crosses a
         threshold. That still causes an occasional re-prefill from the eviction point, but avoids
-        legacy's every-turn prefix mutation.
+        the every-turn prefix mutation of truncate mode.
         """
         keep = max(0, self.cache_image_keep)
         threshold = max(keep + 1, keep * self.cache_image_evict_mult + 1)
 
-        # Grid prompt-embeds are huge request-body payloads; keep at most the latest one even in
-        # cache mode. Production configurations normally leave TYCHO_GRID_EMBEDS off.
-        emb_idx = [i for i, m in enumerate(self.history) if _has_grid_embeds(m)]
-        for i in emb_idx[:-1]:
-            _strip_grid_embeds(self.history[i])
+        # Plugin parts can be large request-body payloads; keep at most the latest one even in
+        # cache mode.
+        part_idx = [i for i, m in enumerate(self.history) if _has_plugin_part(m)]
+        for i in part_idx[:-1]:
+            _strip_plugin_parts(self.history[i])
 
         img_idx = [i for i, m in enumerate(self.history) if _has_image(m)]
         if len(img_idx) >= threshold:
@@ -2289,7 +3379,7 @@ class TychoAgent(Agent):
         # per-prompt image limit), so after it runs, force the surviving IMAGE PAYLOAD count down to
         # `cache_image_cap` by stripping the oldest image-bearing messages. Count payloads, not
         # messages: GAME_OVER and animation evidence can carry multiple PNGs in one user message.
-        # Without this the request exceeds --limit-mm-per-prompt image and vLLM returns a 400.
+        # Without this the request can exceed the endpoint's per-request image limit.
         cap = max(0, self.cache_image_cap)
         while _image_payload_count(self.history) > cap:
             stripped = False
@@ -2301,9 +3391,8 @@ class TychoAgent(Agent):
             if not stripped:
                 break
 
-        # HARD CAP for verbose text/tool round-trips. In Qwen single-mode dev runs, assistant
-        # tool-call inputs plus tool outputs were 89% of retained text and drove 262k-context 400s.
-        # Keep the latest blocks intact as working memory; older details live on disk or can be
+        # HARD CAP for verbose text/tool round-trips: tool-call inputs plus tool outputs can
+        # dominate the retained text of a long level. Keep the latest blocks intact as working memory; older details live on disk or can be
         # re-derived with tools, so replace them with breadcrumbs.
         text_cap = max(0, self.cache_text_keep)
         if text_cap > 0:
@@ -2318,34 +3407,33 @@ class TychoAgent(Agent):
 
 
 def _is_heavy(p) -> bool:
-    """A heavy attachment block on a user turn: rendered media OR the H017 grid-embeds
-    block (~57MB — the single largest payload; replaying it across turns is catastrophic)."""
+    """A heavy attachment block on a user turn: rendered media or an observation-plugin part."""
     return (
         "image_png" in p
         or "video_jpeg_frames" in p
         or "video_gif" in p
         or p.get("type") in ("image_url", "video_url")
-        or "grid_embeds_part" in p
+        or optional_channels.is_plugin_part(p)
     )
 
 
 def _supports_animation_video(cfg) -> bool:
-    """Use video only on served models/stacks where Tycho can send vLLM video_url parts."""
+    """Use video only on served models/stacks where Tycho can send video_url parts."""
 
     return cfg.backend == "openai" and "qwen" in (cfg.model or "").lower()
 
 
-def _has_grid_embeds(m) -> bool:
+def _has_plugin_part(m) -> bool:
     c = m.get("content")
-    return isinstance(c, list) and any("grid_embeds_part" in p for p in c)
+    return isinstance(c, list) and any(optional_channels.is_plugin_part(p) for p in c)
 
 
-def _strip_grid_embeds(m):
-    """Drop ONLY the ~57MB grid-embeds block from a turn (keep its text + image). A breadcrumb
+def _strip_plugin_parts(m):
+    """Drop ONLY the observation-plugin parts from a turn (keep its text + image). A breadcrumb
     isn't needed: the exact grid is on disk and in the text channel for that turn."""
     c = m.get("content")
     if isinstance(c, list):
-        m["content"] = [p for p in c if "grid_embeds_part" not in p]
+        m["content"] = [p for p in c if not optional_channels.is_plugin_part(p)]
 
 
 def _has_image(m) -> bool:
@@ -2385,7 +3473,7 @@ def _content_media_payload_count(parts: list[dict]) -> int:
 
 
 def _strip_image(m):
-    """Drop the heavy attachment block(s) — PNG image and/or the H017 grid-embeds block —
+    """Drop the heavy attachment block(s) — PNG image and/or plugin parts —
     from an old turn, leaving a text breadcrumb. Never emit an empty text block because some
     provider content schemas reject it."""
     note = "[older frame image/grid dropped to bound context — read frames/turn_NNNN.png/.txt if needed]"
@@ -2438,7 +3526,7 @@ def _msg_text_len(m) -> int:
 def _is_elidable_text_block(m) -> bool:
     """Whether this message should count against TYCHO_TEXT_KEEP.
 
-    Tool-heavy Qwen runs accumulate many medium-sized code/output blocks, so this cannot be based
+    Tool-heavy games accumulate many medium-sized code/output blocks, so this cannot be based
     only on a large per-message threshold. Any closed assistant/tool round-trip is eligible; user
     frame text still needs the larger frame threshold.
     """

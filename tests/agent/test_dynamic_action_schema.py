@@ -4,32 +4,45 @@ from tycho.agent.agent import TychoAgent
 from tycho.workspace.agent_tools import tool_specs
 
 
-def test_take_action_schema_is_constrained_without_mutating_base_specs() -> None:
+def test_commit_actions_schema_is_constrained_without_mutating_base_specs() -> None:
     agent = object.__new__(TychoAgent)
     agent._tools_spec = tool_specs("generic", include_builder=True)
 
     active = agent._tools_with_available_actions(["RESET", "ACTION1", "ACTION6"])
-    active_take = next(tool for tool in active if tool["name"] == "take_action")
-    base_take = next(tool for tool in agent._tools_spec if tool["name"] == "take_action")
+    active_take = next(tool for tool in active if tool["name"] == "commit_actions")
+    base_take = next(tool for tool in agent._tools_spec if tool["name"] == "commit_actions")
 
-    assert active_take["schema"]["properties"]["action"]["enum"] == [
+    active_item = active_take["schema"]["properties"]["actions"]["items"]
+    base_item = base_take["schema"]["properties"]["actions"]["items"]
+    assert active_item["properties"]["action"]["enum"] == [
         "RESET", "ACTION1", "ACTION6"
     ]
-    assert "enum" not in base_take["schema"]["properties"]["action"]
+    assert "maxItems" not in active_take["schema"]["properties"]["actions"]
+    assert "enum" not in base_item["properties"]["action"]
 
 
 def test_builder_tool_surface_has_function_editor_but_not_actor_verbosity() -> None:
     tools = tool_specs(
         "generic",
         include_edit_func=True,
-        include_take_action=False,
+        include_actions=False,
         include_set_verbosity=False,
     )
     names = [tool["name"] for tool in tools]
 
     assert "edit_function" in names
     assert "set_verbosity" not in names
-    assert "take_action" not in names
+    assert "commit_actions" not in names
+
+
+def test_no_world_model_tool_surface_omits_world_model_guard() -> None:
+    tools = tool_specs("generic", world_model_enabled=False)
+    commit = next(tool for tool in tools if tool["name"] == "commit_actions")
+    guard = commit["schema"]["properties"]["guard"]["properties"]["type"]
+
+    assert guard["enum"] == ["sparse", "none"]
+    assert "world_model compares" not in commit["description"]
+    assert "prediction grades" not in commit["description"]
 
 
 def test_second_same_turn_compaction_is_allowed_only_after_history_grows() -> None:

@@ -16,6 +16,7 @@ from tycho.serving.llm_client import (
 )
 from tycho.serving.pricing import reply_usage
 from tycho.workspace.agent_tools import canonical
+from tycho.workspace.sandbox import SandboxError
 from tycho.agent.colors import COLORMAP   # shared with the actor so they speak the same language
 from tycho.prompts.render import render_prompt  # builder.system.j2 + builder.user.j2
 
@@ -35,6 +36,8 @@ _BUILDER_SYS = render_prompt("builder.system", colormap=COLORMAP, report_file=RE
 _VERIFY_STATE_PROBE = r'''
 import sys, os, glob
 sys.dont_write_bytecode = True
+try: sys.stdout.reconfigure(line_buffering=True)   # lines already printed survive a timeout
+except Exception: pass
 for _pyc in glob.glob("__pycache__/world_model*.pyc") + glob.glob("__pycache__/wmlib*.pyc"):
     try: os.remove(_pyc)
     except OSError: pass
@@ -115,11 +118,6 @@ try:
             print(f"  archived RESET evidence not replay-scored: attempts={v.get('archived_attempts', 0)}, "
                   f"transitions={v.get('archived_transitions', 0)}, "
                   f"observed-changing={v.get('archived_observed_changed', 0)}")
-        if v.get("variant_used"):
-            strict = v.get("strict_simulation_accuracy")
-            strict_s = "n/a" if strict is None else f"{strict:.2f}"
-            print(f"  strict_simulation_accuracy={strict_s}; observation_variants accepted "
-                  f"{v.get('variant_used')} transition(s) (limit {v.get('variant_limit')})")
         if v.get("unknown_used") or (v.get("prediction_coverage") is not None and v.get("prediction_coverage") < 0.999):
             cov = v.get("prediction_coverage")
             known = v.get("known_cell_accuracy")
@@ -127,7 +125,7 @@ try:
             known_s = "n/a" if known is None else f"{known:.2f}"
             print(f"  prediction_coverage={_cov_desc(cov, cov_status)}; known_cell_accuracy={known_s}; "
                   f"UNKNOWN used on {v.get('unknown_used', 0)} transition(s)")
-        if cell is not None and (sim is not None and sim < 0.999 or v.get("variant_used") or v.get("unknown_used")):
+        if cell is not None and (sim is not None and sim < 0.999 or v.get("unknown_used")):
             print(f"  cell_accuracy={cell_s} strict full-grid diagnostic (UNKNOWN counts as non-matching)")
         pl = {k: lv.get("simulation_accuracy") for k, lv in (v.get("per_level") or {}).items()}
         if pl:
@@ -142,8 +140,6 @@ try:
             print(f"  current level L{cur_level}: simulation_accuracy={cur_s}; "
                   f"matched={cur.get('n_matched', 0)}/evaluated={cur.get('n_changing', 0)}/"
                   f"observed={cur.get('n_total', 0)}")
-        for e in (v.get("variant_errors") or [])[:3]:
-            print(f"  observation_variants issue: {e}")
     # OUTCOME channel — printed BEFORE the dynamics-divergence detail (and before the perfect-dynamics
     # early-exit below), so a model with sim_accuracy=1.0 but a wrong outcome() still surfaces here.
     # level_complete false positives steer the planner to phantom wins; false negatives make it miss
@@ -156,6 +152,22 @@ try:
             print("  outcome: no level_complete or GAME_OVER terminal observed yet — "
                   "transition dynamics may verify before the goal/hazard rule is known; "
                   "outcome() is not fully falsifiable yet (keep hypotheses).")
+            # Decision-state false positives ARE falsifiable without any observed terminal: every
+            # ordinary frame is a state where the level had not ended. Report them here too, so a
+            # too-loose outcome() is visible before the first terminal is seen.
+            lc_nt_s = "n/a" if lc_nt is None else f"{lc_nt:.2f}"
+            go_nt_s = "n/a" if go_nt is None else f"{go_nt:.2f}"
+            parts = []
+            if (lc_nt or 0) > 0:
+                parts.append("LEVEL_COMPLETE TOO LOOSE (labels a decision state as a win)")
+            if (go_nt or 0) > 0:
+                parts.append("GAME_OVER TOO LOOSE (labels a decision state as game_over)")
+            print(f"  outcome channel (decision states only): "
+                  f"decision-state false level_complete={lc_nt_s} (want 0.00), "
+                  f"decision-state false game_over={go_nt_s} (want 0.00) — "
+                  f"{' + '.join(parts) or 'OK'}")
+            for kind, lvl, tn in (g.get("misfires") or [])[:5]:
+                print(f"    {_misfire_desc(kind)}: L{lvl} turn {tn}")
         else:
             lc_t_s = "n/a" if lc_t is None else f"{lc_t:.2f}"
             lc_nt_s = "n/a" if lc_nt is None else f"{lc_nt:.2f}"
@@ -184,18 +196,14 @@ try:
                   f"decision-state false game_over={go_nt_s} (want 0.00) — {verdict}")
             # render bridge: modeled terminal must reproduce the OBSERVED winning frame (terminal event).
             tre = g.get("terminal_render_exact")
-            if g.get("terminal_render_variant_used") or g.get("terminal_render_unknown_used"):
+            if g.get("terminal_render_unknown_used"):
                 strict = g.get("terminal_render_strict_exact")
                 strict_s = "n/a" if strict is None else f"{strict:.2f}"
                 trc = g.get("terminal_render_cell")
                 trc_s = "n/a" if trc is None else f"{trc:.2f}"
                 cov = g.get("terminal_render_prediction_coverage")
                 cov_status = g.get("terminal_render_coverage_status") or _cov_status(cov)
-                bits = []
-                if g.get("terminal_render_variant_used"):
-                    bits.append(f"observation_variants on {g.get('terminal_render_variant_used')} terminal(s)")
-                if g.get("terminal_render_unknown_used"):
-                    bits.append(f"UNKNOWN on {g.get('terminal_render_unknown_used')} terminal(s)")
+                bits = [f"UNKNOWN on {g.get('terminal_render_unknown_used')} terminal(s)"]
                 print(f"  terminal render: accepted with {' and '.join(bits)}; "
                       f"strict_exact={strict_s} coverage={_cov_desc(cov, cov_status)} "
                       f"canonical_cell={trc_s}.")
@@ -207,8 +215,6 @@ try:
                 print(f"  terminal render: exact={tre:.2f} coverage={_cov_desc(cov, cov_status)} "
                       f"cell={trc_s} — your win state does not reproduce "
                       f"the OBSERVED winning frame; fix transition()/render() at the winning action.")
-            for e in (g.get("variant_errors") or [])[:3]:
-                print(f"  outcome observation_variants issue: {e}")
             for kind, lvl, tn in (g.get("misfires") or [])[:5]:
                 print(f"    {_misfire_desc(kind)}: L{lvl} turn {tn}")
     except Exception as e:
@@ -219,7 +225,13 @@ try:
             print(f"  GAME_OVER evidence: {len(deaths)} fatal action(s) observed outside normal transitions")
             for ev in deaths[-3:]:
                 rc = "" if ev.get("row") is None else f" at ({ev.get('row')},{ev.get('col')})"
-                print(f"    L{ev.get('level')} turn {ev.get('turn')} {ev.get('action')}{rc} -> GAME_OVER; "
+                # attempt_turn = the frame of that attempt the fatal action was committed from;
+                # older records only carry the cumulative per-level action count.
+                if ev.get("attempt_turn") is not None:
+                    where = f"from the turn {ev.get('attempt_turn')} frame of its attempt"
+                else:
+                    where = f"after {ev.get('turn')} action(s) on the level"
+                print(f"    L{ev.get('level')} {ev.get('action')}{rc} {where} -> GAME_OVER; "
                       "treat as a negative planning constraint")
     except Exception as e:
         print(f"  (GAME_OVER evidence check raised {type(e).__name__}: {e})")
@@ -270,7 +282,14 @@ def _verify_state(executor) -> tuple[str, tuple[int, int] | None]:
     Returns (text, (divergence_level, divergence_turn) | None).
     The coords let the caller attach the prev+next PNGs for that transition. None when there's
     no divergence to point at (model accurate, no model yet, no transitions, or probe crashed)."""
-    out = executor._run_python(_VERIFY_STATE_PROBE, timeout=30)
+    try:
+        out = executor._run_python(_VERIFY_STATE_PROBE, timeout=30)
+    except (SandboxError, OSError) as exc:
+        # The probe is a convenience; a sandbox failure here must not end the game. Say that no
+        # verdict exists rather than leaving the builder to assume the model was checked.
+        return (f"[verify state] unavailable: the verification probe could not be run "
+                f"({type(exc).__name__}: {str(exc)[:200]}). This says nothing about world_model.py; "
+                "run python verify.py yourself before relying on the model."), None
     text = (out or "[verify state] probe produced no output").strip()
     # parse the structured "first divergence: L<n> turn <t> action <a>" line out of the text
     # output, so the builder caller can read frame PNGs for that transition without re-running
@@ -417,7 +436,7 @@ class WorldModelBuilder:
             results = []
             for c in calls:
                 cn = canonical(c["name"])
-                if cn == "take_action":
+                if cn == "commit_actions":
                     # the builder must NOT act — hard block, tell it so
                     out = "(blocked — you are the builder; you do not take game actions)"
                 else:

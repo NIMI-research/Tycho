@@ -1,0 +1,41 @@
+# Updated study (November 2026): Claude Opus 5.5, reasoning effort high, policy `trigger`.
+# One of 16 study configurations (four models, four policies) with the same limits.
+# See docs/REPRODUCING.md.
+model:
+  backend: anthropic
+  llm_model: claude-opus-5-5
+  # Anthropic Messages API. Adaptive thinking, steered by the effort level, with a summary of the
+  # thinking returned; the output-token limit is the answer budget plus the reasoning allowance.
+  anthropic_thinking: adaptive
+  effort: high
+  http_timeout: 1800
+  retry_budget_s: 3600
+
+reasoning:
+  effort: high
+  max_tokens: 24000
+  max_llm_calls: 3500
+  max_tool_steps: 40
+  max_inference_cost_per_game: 400
+  max_inference_cost_per_level: 50
+
+vision:
+  vision: true
+  render_scale: 16
+  text_grid: full
+
+context:
+  prompt_caching: true
+  history: tail_evict
+  grid_keep: 3
+  image_keep: 3
+  image_evict_mult: 5
+  image_cap: 20
+  reasoning_keep: 1000
+  context_emergency_soft_tokens: 850000
+
+orchestration:
+  mode: trigger
+
+dev:
+  meta_reflect: true

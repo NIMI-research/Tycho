@@ -7,12 +7,15 @@ import json
 from pathlib import Path
 from typing import Iterable, Optional
 
+from tycho.harness import run_hooks
+
 
 RUN_SPEC_SCHEMA = 1
 
 # These knobs control transport recovery or observability, not the policy presented to the agent.
 # They may be adjusted while a long run is active without changing its experimental identity.
 OPERATIONAL_CONFIG_KEYS = {
+    "LLM_BASE_URL",
     "LLM_HTTP_TIMEOUT",
     "LLM_RETRY_BUDGET_S",
     "RUN_HARDWARE",
@@ -41,15 +44,6 @@ _POLICY_FILES = (
 _SOURCE_SUFFIXES = {".py", ".j2", ".tmpl"}
 
 
-def _extension_policy_paths() -> tuple[str, ...]:
-    """Additional score-affecting trees registered by an optional runner extension."""
-    try:
-        from tycho.harness._run_extension import POLICY_PATHS
-    except (ImportError, AttributeError):
-        return ()
-    return tuple(str(path) for path in POLICY_PATHS)
-
-
 class RunSpecError(RuntimeError):
     """The requested continuation differs from the immutable benchmark policy."""
 
@@ -75,7 +69,7 @@ def _policy_paths(repo: Path, include_paths: Optional[Iterable[str]] = None) -> 
     else:
         candidates = [
             repo / value
-            for value in (*_POLICY_TREES, *_extension_policy_paths(), *_POLICY_FILES)
+            for value in (*_POLICY_TREES, *run_hooks.policy_paths(), *_POLICY_FILES)
         ]
     out: set[Path] = set()
     for candidate in candidates:
@@ -86,7 +80,6 @@ def _policy_paths(repo: Path, include_paths: Optional[Iterable[str]] = None) -> 
                 and path.suffix in _SOURCE_SUFFIXES
                 and "__pycache__" not in path.parts
                 and not path.name.startswith(("test_", "smoke_", "probe_"))
-                and path.name != "toy_eval.py"
             )
         elif candidate.is_file():
             out.add(candidate)

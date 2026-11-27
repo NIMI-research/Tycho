@@ -1,6 +1,6 @@
 """Same-batch tool deferral guards.
 
-Native parallel-tool models can emit a cognitive tool and `take_action` in the same response. When
+Native parallel-tool models can emit a cognitive tool and `commit_actions` in the same response. When
 the cognitive tool is supposed to inform the action, committing the same-batch action is stale and
 can spend a scored move before the actor reads the feedback.
 """
@@ -21,7 +21,7 @@ def _set_env(mode: str = "single") -> dict:
         "LLM_BACKEND": "openai",
         "LLM_BASE_URL": "http://127.0.0.1:9",
         "LLM_API_KEY": "dummy",
-        "MPLCONFIGDIR": "/private/tmp",
+        "MPLCONFIGDIR": "/tmp",
         "TYCHO_MODE": mode,
         "TYCHO_VISION": "0",
         "TYCHO_TEXT_GRID": "full",
@@ -37,6 +37,14 @@ def _restore_env(old: dict) -> None:
 
 def _frame(grid, levels_completed=0, state="NOT_FINISHED"):
     return SimpleNamespace(frame=grid, levels_completed=levels_completed, state=state)
+
+
+def _trace_action(item: dict) -> str | None:
+    args = item.get("args") or {}
+    actions = args.get("actions")
+    if isinstance(actions, list) and actions:
+        args = actions[0]
+    return args.get("action")
 
 
 def _check_planner_same_batch_defers_action() -> dict[str, bool]:
@@ -75,8 +83,8 @@ def _check_planner_same_batch_defers_action() -> dict[str, bool]:
             )
             return {
                 "first_action_deferred": any(
-                    t.get("tool") == "take_action"
-                    and t.get("args", {}).get("action") == "ACTION1"
+                    t.get("tool") == "commit_actions"
+                    and _trace_action(t) == "ACTION1"
                     and t.get("deferred") is True
                     for t in trace
                 ),
@@ -88,7 +96,7 @@ def _check_planner_same_batch_defers_action() -> dict[str, bool]:
         _restore_env(old_env)
 
 
-def _check_tool_cap_gets_final_commit_pass() -> dict[str, bool]:
+def _check_tool_cap_keeps_normal_redecision() -> dict[str, bool]:
     old_env = _set_env()
     os.environ["TYCHO_MAX_TOOL_STEPS"] = "1"
     try:
@@ -101,7 +109,7 @@ def _check_tool_cap_gets_final_commit_pass() -> dict[str, bool]:
 
             def _chat(self, call_type, max_tokens=None):
                 self.call_types.append(call_type)
-                if call_type == "freeform_commit":
+                if len(self.call_types) == 2:
                     return {"text": "commit now", "tool_calls": [
                         {"id": "a2", "name": "take_action", "input": {"action": "ACTION2"}},
                     ]}
@@ -119,13 +127,11 @@ def _check_tool_cap_gets_final_commit_pass() -> dict[str, bool]:
             )
             trace = choice.reasoning.get("tool_trace") or []
             return {
-                "final_commit_called": "freeform_commit" in agent.call_types,
-                "chosen_from_final_commit": choice.action.name == "ACTION2",
+                "ordinary_redecision_called": agent.call_types == ["freeform", "freeform"],
+                "chosen_from_redecision": choice.action.name == "ACTION2",
                 "did_not_default_to_first_action": choice.action.name != "ACTION1",
-                "trace_marks_final_commit": any(
-                    t.get("tool") == "take_action"
-                    and t.get("args", {}).get("action") == "ACTION2"
-                    and t.get("final_commit") is True
+                "trace_has_soft_reminder": any(
+                    "normal reasoning and tools remain available" in t.get("text", "")
                     for t in trace
                 ),
             }
@@ -133,8 +139,8 @@ def _check_tool_cap_gets_final_commit_pass() -> dict[str, bool]:
         _restore_env(old_env)
 
 
-def test_tool_cap_gets_final_commit_pass():
-    checks = _check_tool_cap_gets_final_commit_pass()
+def test_tool_cap_keeps_normal_redecision():
+    checks = _check_tool_cap_keeps_normal_redecision()
     assert all(checks.values()), checks
 
 
@@ -170,15 +176,15 @@ def _check_invalid_take_action_reprompts() -> dict[str, bool]:
             trace = choice.reasoning.get("tool_trace") or []
             return {
                 "invalid_not_committed": any(
-                    t.get("tool") == "take_action"
-                    and t.get("args", {}).get("action") == "ACTION5"
+                    t.get("tool") == "commit_actions"
+                    and _trace_action(t) == "ACTION5"
                     and t.get("invalid") is True
                     for t in trace
                 ),
                 "valid_retry_committed": choice.action.name == "ACTION2",
                 "committed_trace_matches_choice": any(
-                    t.get("tool") == "take_action"
-                    and t.get("args") == {"action": "ACTION2"}
+                    t.get("tool") == "commit_actions"
+                    and _trace_action(t) == "ACTION2"
                     and t.get("committed") is True
                     for t in trace
                 ),
@@ -229,8 +235,8 @@ def _check_invalid_action6_coords_reprompt() -> dict[str, bool]:
             )
             return {
                 "invalid_click_not_committed": any(
-                    t.get("tool") == "take_action"
-                    and t.get("args", {}).get("action") == "ACTION6"
+                    t.get("tool") == "commit_actions"
+                    and _trace_action(t) == "ACTION6"
                     and t.get("invalid") is True
                     for t in trace
                 ),
@@ -290,8 +296,8 @@ def _check_builder_owned_world_model_write_blocked() -> dict[str, bool]:
                 "blocked_message_seen": "world_model.py is builder-owned" in tool_text,
                 "world_model_not_overwritten": "BAD = True" not in after and after == before,
                 "same_batch_action_deferred": any(
-                    t.get("tool") == "take_action"
-                    and t.get("args", {}).get("action") == "ACTION1"
+                    t.get("tool") == "commit_actions"
+                    and _trace_action(t) == "ACTION1"
                     and t.get("deferred") is True
                     for t in trace
                 ),
@@ -355,8 +361,8 @@ def _check_no_world_model_write_blocked() -> dict[str, bool]:
                     for t in trace
                 ),
                 "same_batch_action_deferred": any(
-                    t.get("tool") == "take_action"
-                    and t.get("args", {}).get("action") == "ACTION1"
+                    t.get("tool") == "commit_actions"
+                    and _trace_action(t) == "ACTION1"
                     and t.get("deferred") is True
                     for t in trace
                 ),
@@ -371,17 +377,26 @@ def test_no_world_model_world_model_write_blocked_before_action():
     assert all(checks.values()), checks
 
 
-def _check_invalid_final_commit_does_not_record_committed_unavailable_action() -> dict[str, bool]:
+def _check_invalid_action_after_soft_cap_reprompts() -> dict[str, bool]:
     old_env = _set_env()
     os.environ["TYCHO_MAX_TOOL_STEPS"] = "1"
     try:
         from tycho.agent.agent import TychoAgent
 
         class StubTycho(TychoAgent):
+            def __init__(self):
+                super().__init__()
+                self.calls_seen = 0
+
             def _chat(self, call_type, max_tokens=None):
-                if call_type == "freeform_commit":
+                self.calls_seen += 1
+                if self.calls_seen == 2:
                     return {"text": "bad final", "tool_calls": [
                         {"id": "bad_final", "name": "take_action", "input": {"action": "ACTION5"}},
+                    ]}
+                if self.calls_seen == 3:
+                    return {"text": "valid retry", "tool_calls": [
+                        {"id": "good", "name": "take_action", "input": {"action": "ACTION2"}},
                     ]}
                 return {"text": "inspect", "tool_calls": [
                     {"id": "v1", "name": "set_verbosity", "input": {"grid": "off"}},
@@ -398,39 +413,50 @@ def _check_invalid_final_commit_does_not_record_committed_unavailable_action() -
             trace = choice.reasoning.get("tool_trace") or []
             committed = [
                 t for t in trace
-                if t.get("tool") == "take_action" and t.get("committed")
+                if t.get("tool") == "commit_actions" and t.get("committed")
             ]
             return {
-                "falls_back_to_default_after_invalid_final": choice.action.name == "ACTION1",
-                "invalid_final_marked": any(
-                    t.get("tool") == "take_action"
-                    and t.get("args", {}).get("action") == "ACTION5"
+                "valid_retry_committed": choice.action.name == "ACTION2",
+                "invalid_after_soft_cap_marked": any(
+                    t.get("tool") == "commit_actions"
+                    and _trace_action(t) == "ACTION5"
                     and t.get("invalid") is True
-                    and t.get("final_commit") is True
+                    and not t.get("final_commit")
                     for t in trace
                 ),
-                "no_unavailable_action_committed": not committed,
+                "only_available_action_committed": (
+                    len(committed) == 1 and _trace_action(committed[0]) == "ACTION2"
+                ),
             }
     finally:
         _restore_env(old_env)
 
 
-def test_invalid_final_commit_does_not_record_committed_unavailable_action():
-    checks = _check_invalid_final_commit_does_not_record_committed_unavailable_action()
+def test_invalid_action_after_soft_cap_reprompts():
+    checks = _check_invalid_action_after_soft_cap_reprompts()
     assert all(checks.values()), checks
 
 
-def _check_invalid_final_action6_prefers_non_click_fallback() -> dict[str, bool]:
+def _check_invalid_action6_after_soft_cap_reprompts() -> dict[str, bool]:
     old_env = _set_env()
     os.environ["TYCHO_MAX_TOOL_STEPS"] = "1"
     try:
         from tycho.agent.agent import TychoAgent
 
         class StubTycho(TychoAgent):
+            def __init__(self):
+                super().__init__()
+                self.calls_seen = 0
+
             def _chat(self, call_type, max_tokens=None):
-                if call_type == "freeform_commit":
+                self.calls_seen += 1
+                if self.calls_seen == 2:
                     return {"text": "bad final click", "tool_calls": [
                         {"id": "bad_click", "name": "take_action", "input": {"action": "ACTION6"}},
+                    ]}
+                if self.calls_seen == 3:
+                    return {"text": "valid retry", "tool_calls": [
+                        {"id": "good", "name": "take_action", "input": {"action": "ACTION1"}},
                     ]}
                 return {"text": "inspect", "tool_calls": [
                     {"id": "v1", "name": "set_verbosity", "input": {"grid": "off"}},
@@ -446,22 +472,22 @@ def _check_invalid_final_action6_prefers_non_click_fallback() -> dict[str, bool]
             )
             trace = choice.reasoning.get("tool_trace") or []
             return {
-                "invalid_final_marked": any(
-                    t.get("tool") == "take_action"
-                    and t.get("args", {}).get("action") == "ACTION6"
+                "invalid_click_marked": any(
+                    t.get("tool") == "commit_actions"
+                    and _trace_action(t) == "ACTION6"
                     and t.get("invalid") is True
-                    and t.get("final_commit") is True
+                    and not t.get("final_commit")
                     for t in trace
                 ),
-                "fallback_prefers_non_click": choice.action.name == "ACTION1",
+                "model_retry_chooses_non_click": choice.action.name == "ACTION1",
                 "no_center_click": getattr(choice, "x", None) is None and getattr(choice, "y", None) is None,
             }
     finally:
         _restore_env(old_env)
 
 
-def test_invalid_final_action6_prefers_non_click_fallback():
-    checks = _check_invalid_final_action6_prefers_non_click_fallback()
+def test_invalid_action6_after_soft_cap_reprompts():
+    checks = _check_invalid_action6_after_soft_cap_reprompts()
     assert all(checks.values()), checks
 
 
@@ -472,8 +498,8 @@ def main() -> int:
     for name, passed in checks.items():
         print(f"  {name}: {passed}")
         ok = ok and passed
-    checks = _check_tool_cap_gets_final_commit_pass()
-    print("=== tool_cap_final_commit ===")
+    checks = _check_tool_cap_keeps_normal_redecision()
+    print("=== tool_cap_normal_redecision ===")
     for name, passed in checks.items():
         print(f"  {name}: {passed}")
         ok = ok and passed
@@ -492,13 +518,13 @@ def main() -> int:
     for name, passed in checks.items():
         print(f"  {name}: {passed}")
         ok = ok and passed
-    checks = _check_invalid_final_commit_does_not_record_committed_unavailable_action()
-    print("=== invalid_final_commit ===")
+    checks = _check_invalid_action_after_soft_cap_reprompts()
+    print("=== invalid_after_soft_cap ===")
     for name, passed in checks.items():
         print(f"  {name}: {passed}")
         ok = ok and passed
-    checks = _check_invalid_final_action6_prefers_non_click_fallback()
-    print("=== invalid_final_action6 ===")
+    checks = _check_invalid_action6_after_soft_cap_reprompts()
+    print("=== invalid_action6_after_soft_cap ===")
     for name, passed in checks.items():
         print(f"  {name}: {passed}")
         ok = ok and passed

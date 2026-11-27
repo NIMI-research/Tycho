@@ -3,6 +3,7 @@ import importlib.util
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+import pytest
 from arcengine import GameAction
 from arcengine import GameState
 
@@ -20,7 +21,7 @@ def _set_env() -> dict:
         "LLM_BACKEND": "openai",
         "LLM_BASE_URL": "http://127.0.0.1:9",
         "LLM_API_KEY": "dummy",
-        "MPLCONFIGDIR": "/private/tmp",
+        "MPLCONFIGDIR": "/tmp",
         "TYCHO_MODE": "single",
         "TYCHO_VISION": "0",
         "TYCHO_TEXT_GRID": "full",
@@ -130,7 +131,7 @@ def test_actor_header_has_reset_but_wm_feedback_actions_do_not():
         _restore_env(old)
 
 
-def test_tool_cap_fallback_prefers_non_reset_action():
+def test_tool_cap_refuses_to_inject_an_unreasoned_fallback_action():
     old = _set_env()
     try:
         class StubTycho(TychoAgent):
@@ -140,14 +141,18 @@ def test_tool_cap_fallback_prefers_non_reset_action():
         with TemporaryDirectory() as td:
             agent = StubTycho()
             agent.reset("fallback", [GameAction.ACTION1, GameAction.ACTION6], ws_root=td)
-            choice = agent.choose_action(
-                [],
-                _frame(),
-                actor_actions([GameAction.ACTION1, GameAction.ACTION6]),
-            )
+            with pytest.raises(
+                RuntimeError,
+                match="refusing to inject a fallback action",
+            ):
+                agent.choose_action(
+                    [],
+                    _frame(),
+                    actor_actions([GameAction.ACTION1, GameAction.ACTION6]),
+                )
 
-        assert choice.action is GameAction.ACTION1
-        assert choice.reasoning["src"] == "default (tool cap)"
+        assert agent._done_reason == "llm_call_limit_without_action"
+        assert all(not item.get("committed") for item in agent._last_tool_trace)
     finally:
         _restore_env(old)
 

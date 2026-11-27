@@ -9,13 +9,45 @@ import os
 from dataclasses import dataclass, asdict
 
 
+TRUTHY_STRINGS = frozenset({"1", "on", "true", "yes"})
+FALSY_STRINGS = frozenset({"0", "off", "false", "no"})
+
+
+def is_truthy(value) -> bool:
+    """The repo's one bool convention: 1/on/true/yes, case-insensitive, surrounding space ignored."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in TRUTHY_STRINGS
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    """Read an on/off environment switch with the shared truthy convention."""
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return is_truthy(v)
+
+
+def animation_numeric_text_enabled() -> bool:
+    """Whether harness-computed animation verdicts are written into model-facing text.
+
+    Off by default: the model is told that an action produced an animation, how many frames it
+    has and where they are saved, and works out what happened itself. The classifier still runs
+    (it selects which animations get a model-written summary and which keyframes are sent, and
+    it backs `stop_on_eventful_transient`); only its labels and numeric statements are withheld.
+    """
+    return env_flag("TYCHO_ANIMATION_NUMERIC_TEXT")
+
+
 def _envbool(name: str, default: bool = False) -> bool:
     """The repo's bool convention: truthy iff the value is one of 1/on/true/yes (case-insensitive).
     Matches every `os.environ.get(X, "") in ("1","on","true")` site (yes added — harmless superset)."""
     v = os.environ.get(name)
     if v is None:
         return default
-    return v.lower() in ("1", "on", "true", "yes")
+    return v.lower() in TRUTHY_STRINGS
 
 
 def _envint(name: str, default: int) -> int:
@@ -36,21 +68,21 @@ class TychoSettings:
     from_env(); read these instead of os.environ in agent.py. (Backend/serving knobs stay in
     llm_client; context/vision/mode have their own typed resolvers this composes with.)"""
     effort: str                  # TYCHO_EFFORT, falling back to LLM_EFFORT, then "medium"
-    max_tool_steps: int          # cognitive tool calls/turn before a forced action
+    max_tool_steps: int          # ordinary calls/turn before a soft action reminder
+    max_text_only_replies: int   # consecutive tool-less replies per decision before a forced action call; 0 = unlimited
     max_calls: int               # whole-game LLM-call ceiling
-    max_inference_cost_per_game: float   # public-list USD equivalent; 0 = disabled
-    max_inference_cost_per_level: float  # public-list USD equivalent; 0 = disabled
+    max_inference_cost_per_game: float   # list-price cost in USD; 0 = disabled
+    max_inference_cost_per_level: float  # list-price cost in USD; 0 = disabled
     max_tokens: int              # base output budget; Responses adds reasoning headroom
     retry_max_tokens: int        # retry max_tokens (0 = same)
     grid_keep: int               # turns of grid/image kept in context
-    reasoning_keep: int          # raw_reasoning turns kept (defaults to grid_keep)
+    reasoning_keep: int          # replayable provider-reasoning turns kept (defaults to grid_keep)
     vision: bool                 # attach the current-frame PNG
     text_grid: str               # full | diff | none
-    grid_embeds: bool            # attach exact per-cell prompt_embeds
     tool_flavor: str             # "" = auto from model; else claude|gemini|generic
     mode: str                    # TYCHO_MODE (validated against the MODES table by resolve_mode)
     edit_func: bool              # add edit_function to world-model actors (builders always have it)
-    meta_reflect: bool           # dev-only meta-reflection addendum
+    meta_reflect: bool           # dev-only terminal reflection callback
     agent_graph_json: str        # TYCHO_AGENT_GRAPH (declarative orchestration graph, JSON or "")
     log_io: bool                 # LLM_LOG == "1": capture per-call I/O
     animation_summary: bool      # summarize selected information-rich transition animations
@@ -75,17 +107,16 @@ class TychoSettings:
     def from_env(cls) -> "TychoSettings":
         """Resolve + VALIDATE the agent-core config from the environment. Parsing errors / out-of-range
         values raise HERE (launch), not mid-run. Mirrors the exact defaults of the pre-migration inline
-        reads in agent.py (asserted byte-equivalent by test_settings)."""
+        reads in agent.py."""
         grid_keep = _envint("TYCHO_GRID_KEEP", 3)
         text_grid = os.environ.get("TYCHO_TEXT_GRID", "full").lower()
         if text_grid not in ("full", "diff", "none"):
             raise ValueError(f"TYCHO_TEXT_GRID={text_grid!r} not in full|diff|none")
         mode = os.environ.get("TYCHO_MODE", "single").lower()
-        from tycho.workspace.optional_channels import grid_embeds_enabled
-
         s = cls(
             effort=os.environ.get("TYCHO_EFFORT", os.environ.get("LLM_EFFORT", "medium")),
             max_tool_steps=_envint("TYCHO_MAX_TOOL_STEPS", 25),
+            max_text_only_replies=_envint("TYCHO_MAX_TEXT_ONLY_REPLIES", 8),
             max_calls=_envint("TYCHO_MAX_LLM_CALLS", 1100),
             max_inference_cost_per_game=_envfloat("TYCHO_MAX_INFERENCE_COST_PER_GAME", 0.0),
             max_inference_cost_per_level=_envfloat("TYCHO_MAX_INFERENCE_COST_PER_LEVEL", 0.0),
@@ -95,7 +126,6 @@ class TychoSettings:
             reasoning_keep=_envint("TYCHO_REASONING_KEEP", grid_keep),
             vision=_envbool("TYCHO_VISION", default=True),  # default "1"
             text_grid=text_grid,
-            grid_embeds=grid_embeds_enabled(),
             tool_flavor=os.environ.get("TYCHO_TOOL_FLAVOR", "") or "",
             mode=mode,
             edit_func=_envbool("TYCHO_EDIT_FUNC"),
@@ -115,7 +145,14 @@ class TychoSettings:
         return s
 
     def _validate(self) -> None:
-        for f in ("max_tool_steps", "max_calls", "max_tokens", "grid_keep", "reasoning_keep"):
+        for f in (
+            "max_tool_steps",
+            "max_text_only_replies",
+            "max_calls",
+            "max_tokens",
+            "grid_keep",
+            "reasoning_keep",
+        ):
             if getattr(self, f) < 0:
                 raise ValueError(f"TychoSettings.{f} must be >= 0, got {getattr(self, f)}")
         for f in ("max_inference_cost_per_game", "max_inference_cost_per_level"):

@@ -22,7 +22,7 @@ def _set_env(mode: str) -> dict:
         "LLM_BACKEND": "openai",
         "LLM_BASE_URL": "http://127.0.0.1:9",
         "LLM_API_KEY": "dummy",
-        "MPLCONFIGDIR": "/private/tmp",
+        "MPLCONFIGDIR": "/tmp",
         "TYCHO_MODE": mode,
         "TYCHO_VISION": "0",
         "TYCHO_TEXT_GRID": "full",
@@ -39,7 +39,9 @@ def _frame(grid, levels_completed=0, state="NOT_FINISHED"):
     return SimpleNamespace(frame=grid, levels_completed=levels_completed, state=state)
 
 
-def _run(mode: str) -> dict[str, bool]:
+def _run(mode: str, *, summary_writes_note: bool = True) -> dict[str, bool]:
+    """Drive one level boundary. With ``summary_writes_note=False`` the model's summary pass
+    writes nothing, so the harness has to produce the carry-forward note itself."""
     old_env = _set_env(mode)
     try:
         from tycho.agent.agent import TychoAgent
@@ -64,11 +66,13 @@ def _run(mode: str) -> dict[str, bool]:
                 return "World-model builder report (stub): confidence: high\nrecommended_action: ACTION1"
 
             def _chat(self, call_type, max_tokens=None):
-                if call_type == "level_summary":
+                if call_type in {"level_summary", "level_boundary"}:
                     self.summary_calls += 1
                     prompt = self._latest_boundary_prompt()
                     if prompt and not self.summary_prompts:
                         self.summary_prompts.append(prompt)
+                    if not summary_writes_note:
+                        return {"text": "done", "tool_calls": []}
                     if self.summary_calls == 1:
                         tool_calls = [
                             {"id": "w1", "name": "write_file", "input": {
@@ -118,28 +122,72 @@ def _run(mode: str) -> dict[str, bool]:
             )
             boundary_prompt = agent.summary_prompts[0] if agent.summary_prompts else ""
             world_model_text = (ws / "world_model.py").read_text()
+            level_note = (ws / "notes" / "level_0_insights.md").read_text()
             checks = {
-                "summary_prompt_mentions_terminal": (
-                    "terminal.txt" in boundary_prompt
-                    and "terminal.json" in boundary_prompt
-                ),
-                "summary_prompt_blocks_action": "Do not take an action" in boundary_prompt,
-                "level_notes_written": (ws / "notes" / "level_0_insights.md").exists(),
-                "world_model_notes_written": (
-                    (ws / "notes" / "world_model.md").read_text().strip()
-                    == "terminal-derived model insight"
-                ),
+                "level_notes_written": bool(level_note),
                 "new_level_prompt_no_previous_terminal_block": "[previous level WON]" not in history_text,
                 "new_level_prompt_mentions_carry_files": (
                     "If notes/level_0_insights.md exists, read it." in history_text
-                    and "If you have derived a reliable world model" in history_text
-                    and "whether init_state() still holds" in history_text
+                    and (
+                        # The stub actor never edits world_model.py, so an actor-owned model is
+                        # still the seed template and the level start says so instead.
+                        "world_model.py is still the unedited seed template; it models nothing yet."
+                        in history_text
+                        and "If you have derived a reliable world model" not in history_text
+                        if agent._mode_spec.actor_writes_wm
+                        else "If you have derived a reliable world model" in history_text
+                        and "whether init_state() still holds" in history_text
+                        and "unedited seed template" not in history_text
+                    )
                 ),
                 "agent_advanced_to_level_1": agent.level == 1 and agent.turn_in_level == 1,
                 "new_level_grid_recorded": (ws / "level_1" / "turn_000.txt").exists(),
                 "old_terminal_record_still_present": (ws / "level_0" / "terminal.txt").exists(),
                 "actions_returned": first.action.name == "ACTION1" and second.action.name == "ACTION1",
             }
+            if summary_writes_note:
+                checks.update({
+                    "summary_prompt_mentions_terminal": (
+                        "terminal.txt" in boundary_prompt
+                        and "terminal.json" in boundary_prompt
+                    ),
+                    "summary_prompt_blocks_action": "Do not take an action" in boundary_prompt,
+                    "summary_prompt_says_tool_call_code_is_not_kept": (
+                        "code written inside Python tool calls is lost when the conversation is cleared"
+                        in boundary_prompt
+                        and "save it as a file and name that file in the level insights"
+                        in boundary_prompt
+                    ),
+                    "world_model_notes_written": (
+                        (ws / "notes" / "world_model.md").read_text().strip()
+                        == "terminal-derived model insight"
+                    ),
+                })
+            else:
+                checks.update({
+                    "fallback_follows_one_summary_call": agent.summary_calls == 1,
+                    "fallback_names_its_reason": (
+                        "LLM consolidation did not produce the requested note" in level_note
+                    ),
+                    "deterministic_summary_is_marked": (
+                        "tycho deterministic level carry-forward" in level_note
+                    ),
+                    "deterministic_summary_contains_exact_evidence": (
+                        "Exact solved metadata" in level_note
+                        and "Exact terminal metadata" in level_note
+                        and '"action":"ACTION1"' in level_note
+                    ),
+                    "deterministic_summary_is_compact_valid_metadata": (
+                        "terminal_grid" not in level_note
+                        and "truncated" not in level_note
+                        and '"source":"level_0/terminal.json"' in level_note
+                        and len(level_note.encode("utf-8")) < 5_000
+                    ),
+                    "deterministic_summary_mentions_persistent_state": (
+                        "notes/playbook.md" in level_note
+                        and "world_model.py" in level_note
+                    ),
+                })
             if mode in ("orchestrator", "trigger"):
                 checks["builder_owned_prompt_variant"] = (
                     "world_model.py is builder-owned in this mode" in boundary_prompt
@@ -163,9 +211,13 @@ def _run(mode: str) -> dict[str, bool]:
                 })
             elif mode == "orchestrator":
                 checks["orchestrator_builder_not_auto_fired"] = len(agent.builder_reasons) == 0
-            else:
+            elif summary_writes_note:
                 checks["single_prompt_can_update_model"] = (
                     "update world_model.py" in boundary_prompt
+                )
+            else:
+                checks["deterministic_single_keeps_world_model"] = (
+                    "world_model.py" in level_note
                 )
             return checks
     finally:
@@ -176,6 +228,46 @@ def test_level_boundary_modes():
     for mode in ("single", "orchestrator", "trigger"):
         checks = _run(mode)
         assert all(checks.values()), {mode: checks}
+
+
+def test_level_note_falls_back_to_exact_carry_forward_when_the_summary_writes_none():
+    checks = _run("single", summary_writes_note=False)
+    assert all(checks.values()), checks
+
+
+def test_level_summary_tool_failure_is_fully_fail_open() -> None:
+    old_env = _set_env("no_world_model")
+    try:
+        from tycho.agent.agent import TychoAgent
+
+        class StubTycho(TychoAgent):
+            def _chat(self, call_type, max_tokens=None):
+                assert call_type == "level_summary"
+                return {
+                    "text": "reading exact evidence",
+                    "tool_calls": [{
+                        "id": "r1",
+                        "name": "read_file",
+                        "input": {"path": "level_0/terminal.json"},
+                    }],
+                }
+
+        with TemporaryDirectory() as td:
+            agent = StubTycho()
+            agent.reset("boundary_tool_failure", [GameAction.ACTION1], ws_root=td)
+            agent.ws.record_solved(0, "ACTION1")
+            agent.ws.record_terminal(0, [[1]], action="ACTION1")
+
+            def fail_tool(_name, _args):
+                raise RuntimeError("synthetic tool failure")
+
+            agent.exec.execute = fail_tool
+            agent._summarize_level()
+
+            note = (Path(agent.ws.dir) / "notes" / "level_0_insights.md").read_text()
+            assert "RuntimeError during level consolidation" in note
+    finally:
+        _restore_env(old_env)
 
 
 def main() -> int:

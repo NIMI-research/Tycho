@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -26,8 +27,15 @@ from typing import Any
 
 from arcengine import GameAction, GameState
 
+from tycho.harness.frame_stack import decision_frame  # engine frame-stack rule (single source)
 from tycho.harness.inference_budget import cap_trace_by_inference_cost
-from tycho.serving.pricing import PRICE_SCHEDULE
+from tycho.serving.pricing import PRICE_SCHEDULE, price_schedule_for
+
+
+def _schedule_label(*models: str) -> str:
+    """Schedule of the row(s) that priced a budget replay; the legacy label if none is known."""
+    labels = sorted({label for label in (price_schedule_for(model) for model in models) if label})
+    return "+".join(labels) if labels else PRICE_SCHEDULE
 
 TRACE_SCHEMA_VERSION = 1
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -60,6 +68,25 @@ def grid_sha256(grid: Any) -> str | None:
     return hashlib.sha256(payload).hexdigest()
 
 
+# Scorecard metadata carries only the policy summary: approach, mode, seed and counts. A trace
+# is identified by its content hash.
+_SCORECARD_SUMMARY_KEYS = ("approach", "mode", "seed", "n_requested", "n_finished", "n_reportable")
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")   # a short name such as a policy name
+
+
+def _scorecard_summary(manifest: dict | None) -> dict:
+    """The policy summary of one run manifest (see ``_SCORECARD_SUMMARY_KEYS``)."""
+    out: dict = {}
+    for key in _SCORECARD_SUMMARY_KEYS:
+        value = (manifest or {}).get(key)
+        if key in ("approach", "mode"):
+            if isinstance(value, str) and _PLAIN_NAME.fullmatch(value):
+                out[key] = value
+        elif isinstance(value, int) and not isinstance(value, bool):
+            out[key] = value
+    return out
+
+
 def _source_run_id(directory: Path, manifest: dict) -> str:
     existing = manifest.get("run_spec_fingerprint") or manifest.get("run_id")
     if existing:
@@ -74,26 +101,27 @@ def _source_run_id(directory: Path, manifest: dict) -> str:
 
 
 def _grid_to_list(frame) -> list | None:
-    if frame is None or not len(frame):
+    grid = decision_frame(frame)   # the next playable board: always frame[-1]
+    if grid is None:
         return None
-    grid = frame[-1]
-    return [list(map(int, row)) for row in grid]
-
-
-def _grid_to_first(frame) -> list | None:
-    if frame is None or not len(frame):
-        return None
-    grid = frame[0]
     return [list(map(int, row)) for row in grid]
 
 
 def _observed_grid(frame) -> list | None:
-    """Grid convention matching tycho.harness.harness.TraceStep.frame."""
+    """Grid convention matching tycho.harness.harness.TraceStep.frame: always the LAST frame.
+
+    A GAME_OVER response needs no special case. ``arcengine.base_game.ARCBaseGame.perform_action``
+    appends renders in strict order and exits on
+    ``is_action_complete() == (not self._next_level and self._action_complete)``; ``lose()`` only
+    sets state and never arms ``_next_level``, so nothing is appended after the death render and it
+    is ``frame[-1]``. (Only a level ADVANCE appends a trailing new-level frame.)
+
+    Traces exported before this was corrected stored ``frame[0]`` here; ``_validate`` still accepts
+    those via the GAME_OVER hash-anywhere-in-sequence tolerance below, so old traces stay replayable.
+    """
 
     if frame is None:
         return None
-    if getattr(frame, "state", None) == GameState.GAME_OVER:
-        return _grid_to_first(frame.frame) or _grid_to_list(frame.frame)
     return _grid_to_list(frame.frame)
 
 
@@ -276,8 +304,11 @@ def _game_trace_with_budget(
     game.inference_cost_usd = result.cost_usd
     game.original_inference_cost_usd = result.original_cost_usd
     game.inference_budget = {
-        "price_schedule": PRICE_SCHEDULE,
+        "price_schedule": _schedule_label(default_model),
         "policy": "post_action_soft_cap",
+        "cost_basis": "retained_trajectory",
+        "cost_is_lower_bound": result.cost_is_lower_bound,
+        "steps_charged_at_recovery": result.steps_charged_at_recovery,
         "max_cost_per_game_usd": max_cost_per_game_usd,
         "max_cost_per_level_usd": max_cost_per_level_usd,
         "cap_triggered": result.cap_triggered,
@@ -351,8 +382,11 @@ def _materialized_budget_record(
     unfinished_actions = len(trace) - completed_actions
     n_levels = int(rec.get("n_levels") or 0)
     budget = {
-        "price_schedule": PRICE_SCHEDULE,
+        "price_schedule": _schedule_label(default_model),
         "policy": "post_action_soft_cap",
+        "cost_basis": "retained_trajectory",
+        "cost_is_lower_bound": result.cost_is_lower_bound,
+        "steps_charged_at_recovery": result.steps_charged_at_recovery,
         "max_cost_per_game_usd": max_cost_per_game_usd,
         "max_cost_per_level_usd": max_cost_per_level_usd,
         "cap_triggered": result.cap_triggered,
@@ -401,6 +435,8 @@ def _materialized_budget_record(
         "trace": trace,
         "partial": False,
         "inference_budget": budget,
+        # The source record's call count and overhead describe the whole game, not this prefix.
+        "cost_accounting": None,
         "action_accounting": "all_in_play_controls_including_reset",
     })
     return capped, budget
@@ -493,8 +529,9 @@ def materialize_budgeted_run(
         "source_run_id": _source_run_id(source, source_manifest),
         "materialized_at": datetime.now(timezone.utc).isoformat(),
         "inference_budget": {
-            "price_schedule": PRICE_SCHEDULE,
+            "price_schedule": _schedule_label(default_model),
             "policy": "post_action_soft_cap",
+            "cost_basis": "retained_trajectory",
             "max_cost_per_game_usd": max_inference_cost_per_game_usd,
             "max_cost_per_level_usd": max_inference_cost_per_level_usd,
             "price_model_override": price_model or None,
@@ -610,21 +647,15 @@ def export_trace(
             _source_run_id(directory, manifest)
             for directory, manifest in zip(run_dirs, manifests)
         ],
-        "source_manifests": [
-            {
-                k: manifest.get(k)
-                for k in (
-                    "approach", "model", "seed", "effort", "mode", "backend", "git_version",
-                    "mean_rhae_clean", "mean_rhae", "n_reportable", "n_finished", "requested_games",
-                )
-                if k in manifest
-            }
-            for manifest in manifests
-        ],
+        "source_manifests": [_scorecard_summary(manifest) for manifest in manifests],
         "seed": _common_seed(manifests),
         "inference_budget": {
-            "price_schedule": PRICE_SCHEDULE,
+            "price_schedule": _schedule_label(
+                *([price_model] if price_model
+                  else [str((manifest or {}).get("model") or "") for manifest in manifests])
+            ),
             "policy": "post_action_soft_cap",
+            "cost_basis": "retained_trajectory",
             "max_cost_per_game_usd": max_inference_cost_per_game_usd,
             "max_cost_per_level_usd": max_inference_cost_per_level_usd,
             "price_model_override": price_model or None,
@@ -697,10 +728,10 @@ def _validate_step(game: GameTrace, action: ReplayAction, frame, *, validate_fra
         )
     if validate_frames and action.expected_frame_sha256:
         got_hash = grid_sha256(_observed_grid(frame))
-        # GAME_OVER responses may contain a multi-frame terminal/animation sequence. Older trace
-        # records stored the last grid while newer harness code uses the first terminal-evidence
-        # grid for the side channel. Both are valid if the recorded grid appears in the deterministic
-        # response sequence; state and levels_completed are still checked above.
+        # GAME_OVER responses may contain a multi-frame animation ending on the death render.
+        # Traces exported while the harness wrongly recorded frame[0] here hold that decorative
+        # grid instead. Both are accepted as long as the recorded grid appears somewhere in the
+        # deterministic response sequence; state and levels_completed are still checked above.
         if (
             got_hash != action.expected_frame_sha256
             and not (state == "GameState.GAME_OVER" and action.expected_frame_sha256 in _frame_grid_hashes(frame))
@@ -746,10 +777,15 @@ def replay_trace(
     scorecard_id = replay_manifest.get("scorecard_id")
     if not scorecard_id:
         trace_sha256 = hashlib.sha256(Path(trace_path).read_bytes()).hexdigest()
+        # Scorecard metadata carries only the policy summary: approach, mode, seed and counts.
+        recorded = trace_doc.get("source_manifests") or (
+            [trace_doc["source_manifest"]] if trace_doc.get("source_manifest") else []
+        )
         opaque = {
             "tycho_submission_trace_sha256": trace_sha256,
-            "source_manifests": trace_doc.get("source_manifests")
-            or ([trace_doc["source_manifest"]] if trace_doc.get("source_manifest") else []),
+            "source_manifests": [
+                _scorecard_summary(item) for item in recorded if isinstance(item, dict)
+            ],
         }
         scorecard_id = arc.create_scorecard(
             source_url=source_url,
@@ -896,9 +932,9 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--out", required=True, type=Path)
     ex.add_argument("--allow-errors", action="store_true", help="allow records with error/no trace")
     ex.add_argument("--max-inference-cost-per-game", type=float, default=0.0,
-                    help="post-action public-list USD-equivalent cap per game (0 = off)")
+                    help="post-action list-price cost cap per game in USD (0 = off)")
     ex.add_argument("--max-inference-cost-per-level", type=float, default=0.0,
-                    help="post-action public-list USD-equivalent cap per level (0 = off)")
+                    help="post-action list-price cost cap per level in USD (0 = off)")
     ex.add_argument("--price-model", default="",
                     help="model used when a recorded call lacks its own model id")
     ex.set_defaults(func=_main_export)

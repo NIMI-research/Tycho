@@ -3,6 +3,8 @@ import numpy as np
 from tycho.harness.animation_evidence import (
     AnimationEvidenceConfig,
     analyze_frame_sequence,
+    numeric_animation_summary,
+    numeric_animation_summary_text,
 )
 
 
@@ -87,3 +89,22 @@ def test_keyframe_budget_is_respected():
     assert len(decision.selected_original_indices) <= 5
     assert 0 in decision.selected_original_indices
     assert len(frames) - 1 in decision.selected_original_indices
+
+
+def test_numeric_summary_exposes_retracting_flash_without_model_analysis():
+    base = _blank()
+    flash = base.copy()
+    flash[32:42, 32:40] = 2
+    frames = [base, flash, base.copy(), flash.copy(), base.copy()]
+
+    summary = numeric_animation_summary(frames)
+    text = numeric_animation_summary_text(summary)
+
+    assert summary["returned_to_start"] is True
+    assert summary["endpoint_changed_cells"] == 0
+    assert summary["transient_union_cells"] == 80
+    assert summary["transient_union_bbox"] == [32, 32, 41, 39]
+    assert summary["frame_changed_cells_vs_first"] == [0, 80, 0, 80, 0]
+    assert summary["peak_value_changes"] == [{"from": 0, "to": 2, "cells": 80}]
+    assert "returned to start: yes" in text
+    assert "0→2 (80 cells)" in text

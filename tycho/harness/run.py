@@ -4,8 +4,8 @@ Usage:
     python -m tycho.harness.run --approach tycho --split smoke
 
 The primary benchmark entry point is `tycho.harness.run_parallel`. This smaller runner reads
-`tycho/harness/splits/<name>.txt` when a project supplies named split files. A split named
-`holdout` requires `--i-am-sure` and records its use.
+`tycho/harness/splits/<name>.txt` when a project supplies named split files; this repository
+ships none. A split named `holdout` requires `--i-am-sure` and records its use.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import run_hooks
 from .diagnostics import summarize
 from .harness import RESULTS_DIR, RunSummary, _load_arcade, run_env
 from .scoring import EnvResult, LevelResult, benchmark_score
@@ -47,11 +48,7 @@ def load_split(split: str) -> list[str]:
 APPROACH_MODULES = {
     "tycho": "tycho.agent.agent",
 }
-try:
-    from tycho.harness._run_extension import APPROACH_MODULES as _EXTENSION_APPROACH_MODULES
-except (ImportError, AttributeError):
-    _EXTENSION_APPROACH_MODULES = {}
-APPROACH_MODULES.update(_EXTENSION_APPROACH_MODULES)
+APPROACH_MODULES.update(run_hooks.approach_modules())
 
 
 def _agent_module(approach: str = "tycho"):

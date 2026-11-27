@@ -79,7 +79,7 @@ def test_materializer_restores_manifest_and_preserves_harness_evidence(tmp_path:
     source = tmp_path / "source" / "game"
     source.mkdir(parents=True)
     (source / "world_model.py").write_text("VALUE = 7\n")
-    (source / "state.bin").write_bytes(b"latent")
+    (source / "state.bin").write_bytes(b"hidden")
     store = WorkspaceVersionStore(source)
     versions, _, _ = store.capture()
 
@@ -95,6 +95,6 @@ def test_materializer_restores_manifest_and_preserves_harness_evidence(tmp_path:
     )
 
     assert (destination / "world_model.py").read_text() == "VALUE = 7\n"
-    assert (destination / "state.bin").read_bytes() == b"latent"
+    assert (destination / "state.bin").read_bytes() == b"hidden"
     assert not (destination / "stale.py").exists()
     assert (destination / "level_0" / "turn_000.txt").read_text() == "observation"

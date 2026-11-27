@@ -389,6 +389,122 @@ class GameJournal:
             # report the action as failed and risk replaying it twice.
             pass
 
+    # ---- per-step reasoning log -------------------------------------------------------------
+    # The checkpoint restores the actor exactly but stores no per-step transcript, and the record
+    # holding the transcripts is written only when the worker ends (or, as a sidecar, when a level
+    # completes). A worker killed in between would leave its executed steps without reasoning and
+    # call logs. ``steps.jsonl`` closes that gap: one line per committed live step, appended right
+    # after the checkpoint advances. Large text bodies (workspace file contents, which repeat from
+    # step to step) are stored once in ``step_blobs/`` and referenced by digest.
+
+    _STEP_BLOB_PREFIX = "\x00blob="
+    _STEP_BLOB_MIN_BYTES = 512
+
+    @property
+    def step_log_path(self) -> Path:
+        return self.dir / "steps.jsonl"
+
+    @property
+    def step_blob_dir(self) -> Path:
+        return self.dir / "step_blobs"
+
+    def _externalize_step_text(self, reasoning: dict) -> dict:
+        workspace = reasoning.get("workspace")
+        if isinstance(workspace, dict):
+            # Same lossless write-time compaction as the game record: drop the per-frame files that
+            # are re-listed on every step. Works on a copy; the live trace is left untouched.
+            from tycho.harness.record_slim import _slim_step_workspace
+            reasoning = {**reasoning, "workspace": dict(workspace)}
+            _slim_step_workspace(reasoning)
+            workspace = reasoning["workspace"]
+        contents = workspace.get("contents") if isinstance(workspace, dict) else None
+        if not isinstance(contents, dict):
+            return reasoning
+        slim = {}
+        for name, text in contents.items():
+            if isinstance(text, str) and len(text) >= self._STEP_BLOB_MIN_BYTES \
+                    and not text.startswith("\x00"):
+                data = text.encode("utf-8")
+                digest = hashlib.sha256(data).hexdigest()
+                target = self.step_blob_dir / digest
+                if not target.exists():
+                    _atomic_write_bytes(target, data)
+                slim[name] = f"{self._STEP_BLOB_PREFIX}{digest}"
+            else:
+                slim[name] = text
+        return {**reasoning, "workspace": {**workspace, "contents": slim}}
+
+    def _internalize_step_text(self, reasoning: dict) -> dict:
+        workspace = reasoning.get("workspace")
+        contents = workspace.get("contents") if isinstance(workspace, dict) else None
+        if not isinstance(contents, dict):
+            return reasoning
+        for name, text in list(contents.items()):
+            if not (isinstance(text, str) and text.startswith(self._STEP_BLOB_PREFIX)):
+                continue
+            digest = text[len(self._STEP_BLOB_PREFIX):]
+            if _SHA256.fullmatch(digest) is None:
+                raise ValueError(f"invalid step blob reference for {name}")
+            contents[name] = (self.step_blob_dir / digest).read_text(encoding="utf-8")
+        return reasoning
+
+    def record_step_reasoning(
+        self,
+        k: int,
+        *,
+        action: str,
+        x: Optional[int],
+        y: Optional[int],
+        reasoning: Optional[dict],
+    ) -> None:
+        """Append the reasoning of committed action ``k`` (call after ``record_step``)."""
+        if not isinstance(reasoning, dict) or not reasoning:
+            return
+        line = json.dumps(
+            {"k": int(k), "action": action, "x": x, "y": y,
+             "reasoning": self._externalize_step_text(reasoning)},
+            default=str,
+        )
+        with self.step_log_path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def step_reasoning(self) -> dict[int, dict]:
+        """Reasoning per committed action index; the last line written for an index wins.
+
+        Lines for indices at or beyond the committed prefix, lines whose action differs from the
+        committed action, and unreadable lines are ignored: this log is evidence for the trace, and
+        never changes what is replayed.
+        """
+        if not self.step_log_path.exists():
+            return {}
+        try:
+            committed = {int(row["k"]): row for row in self.steps()}
+        except ResumeError:
+            return {}
+        out: dict[int, dict] = {}
+        try:
+            handle = self.step_log_path.open(encoding="utf-8")
+        except OSError:
+            return {}
+        with handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                    index = int(row["k"])
+                    journal_row = committed.get(index)
+                    if journal_row is None or row.get("action") != journal_row.get("action") \
+                            or row.get("x") != journal_row.get("x") \
+                            or row.get("y") != journal_row.get("y"):
+                        continue
+                    reasoning = row.get("reasoning")
+                    if isinstance(reasoning, dict) and reasoning:
+                        out[index] = self._internalize_step_text(reasoning)
+                except (ValueError, KeyError, TypeError, OSError):
+                    continue
+        return out
+
     def _collect_garbage(self) -> None:
         pointers = [
             pointer

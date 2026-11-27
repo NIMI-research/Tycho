@@ -1,4 +1,5 @@
 import sys, os, glob, time
+_PROBE_STARTED = time.monotonic()
 sys.dont_write_bytecode = True
 # The agent re-edits world_model.py within sub-second gaps; CPython validates a cached .pyc by source
 # mtime truncated to whole seconds, so a stale .pyc from a prior edit in the same second is wrongly
@@ -138,8 +139,6 @@ def _initial_render_status(stats):
         return "fail_vacuous"
     if not stats.get("initial_render_ok"):
         return "fail"
-    if stats.get("initial_render_variant_used"):
-        return "pass_with_variant"
     if stats.get("initial_render_unknown_used"):
         return "pass_partial"
     return "pass"
@@ -166,8 +165,6 @@ def _terminal_render_level_status(stats):
         return "fail_vacuous"
     if stats.get("terminal_render_ok") is False:
         return "fail"
-    if stats.get("terminal_render_variant_used"):
-        return "pass_with_variant"
     if stats.get("terminal_render_unknown_used"):
         return "pass_with_unknown"
     return "pass_partial" if coverage_status == "partial" else "pass"
@@ -179,9 +176,38 @@ def _first_divergence_label(fd):
     return f"L{fd['level']} turn {fd['turn']} action {fd['action']} — {fd['diff']}"
 
 
+# The sandbox does not inherit the harness environment; the harness passes these in (see
+# ToolExecutor._wm_feedback). The literals are the same defaults for a direct run.
 _PLAN_METHOD = os.environ.get("TYCHO_AUTO_PLAN_METHOD", "astar")
-_PLAN_MAX_NODES = int(os.environ.get("TYCHO_AUTO_PLAN_MAX_NODES", "5000"))
-_PLAN_TIMEOUT_S = float(os.environ.get("TYCHO_AUTO_PLAN_TIMEOUT_S", "3.0"))
+_PLAN_MAX_NODES = int(os.environ.get("TYCHO_AUTO_PLAN_MAX_NODES", "50000"))
+_PLAN_TIMEOUT_S = float(os.environ.get("TYCHO_AUTO_PLAN_TIMEOUT_S", "30.0"))
+# The search holds every generated state. A state that carries a full 64x64 grid costs roughly
+# 18 KB per generated state, so the node budget alone does not bound memory; the search is stopped
+# at this resident size, well inside the sandbox memory limit.
+_PLAN_MAX_RSS_MB = 500.0
+# Wall-clock budget of this whole probe as granted by the harness (0 = not given). The planner
+# never gets more than what is left of it, so the verification report is always returned.
+_PROBE_BUDGET_S = float(os.environ.get("TYCHO_PROBE_BUDGET_S", "0") or 0)
+_PROBE_EXIT_MARGIN_S = 5.0
+
+
+def _planner_time_limit():
+    if _PROBE_BUDGET_S <= 0:
+        return _PLAN_TIMEOUT_S
+    left = _PROBE_BUDGET_S - (time.monotonic() - _PROBE_STARTED) - _PROBE_EXIT_MARGIN_S
+    return min(_PLAN_TIMEOUT_S, left)
+
+
+def _rss_mb():
+    """Peak resident size of this process in MB (0 when it cannot be read)."""
+    try:
+        import resource
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak / (1024.0 * 1024.0) if sys.platform == "darwin" else peak / 1024.0
+    except Exception:
+        return 0.0
+# A found plan is printed up to this many actions; plan.py prints and validates the whole plan.
+_PLAN_SHOWN_ACTIONS = 40
 
 
 def _planner_probe():
@@ -196,17 +222,29 @@ def _planner_probe():
     class PlannerTimeout(BaseException):
         pass
 
+    class PlannerMemoryLimit(BaseException):
+        pass
+
     started = time.monotonic()
+    limit_s = _planner_time_limit()
+    if limit_s < 0.5:
+        # Verification used the probe's time; searching now would only lose the report above.
+        return {"status": "timeout", "elapsed_s": 0.0, "limit_s": max(0.0, limit_s)}
     old_handler = None
     used_signal = False
     try:
         import signal
 
-        def _timeout(_signum, _frame):
-            raise PlannerTimeout()
+        def _tick(_signum, _frame):
+            over_time = time.monotonic() - started >= limit_s
+            over_memory = not over_time and _rss_mb() > _PLAN_MAX_RSS_MB
+            if over_time or over_memory:
+                # Disarm first: a second tick must not raise while the first is being handled.
+                signal.setitimer(signal.ITIMER_REAL, 0.0)
+                raise PlannerTimeout() if over_time else PlannerMemoryLimit()
 
-        old_handler = signal.signal(signal.SIGALRM, _timeout)
-        signal.setitimer(signal.ITIMER_REAL, _PLAN_TIMEOUT_S)
+        old_handler = signal.signal(signal.SIGALRM, _tick)
+        signal.setitimer(signal.ITIMER_REAL, min(0.1, limit_s), 0.1)
         used_signal = True
     except Exception:
         used_signal = False
@@ -245,13 +283,16 @@ def _planner_probe():
             )
             plan = plan_diag.get("plan") if plan_diag.get("status") == "found" else None
             plan_status = plan_diag.get("status", "no_plan_within_budget")
-        return {"status": plan_status,
+        return {"status": plan_status, "limit_s": limit_s,
                 "plan": plan, "action_count": action_count, "action_error": action_error,
                 "planner_diagnostics": plan_diag,
                 "subgoal_diagnostics": subgoal_diag,
                 "elapsed_s": time.monotonic() - started}
     except PlannerTimeout:
-        return {"status": "timeout", "elapsed_s": time.monotonic() - started}
+        return {"status": "timeout", "elapsed_s": time.monotonic() - started, "limit_s": limit_s}
+    except PlannerMemoryLimit:
+        return {"status": "memory_limit", "elapsed_s": time.monotonic() - started,
+                "rss_mb": _rss_mb()}
     except Exception as e:
         import traceback
         return {"status": "error", "error": f"{type(e).__name__}: {e}",
@@ -268,15 +309,54 @@ def _planner_probe():
                 pass
 
 
+def _outcome_diag(stats):
+    """Which way outcome() disagrees with the terminal evidence in `stats` (all levels or one)."""
+    diag = []
+    if (stats.get("level_complete_on_terminal") or 0) < 1 and stats.get("level_complete_observable"):
+        diag.append("misses observed level_complete terminal(s)")
+    if (stats.get("level_complete_on_nonterminal") or 0) > 0:
+        diag.append("returns level_complete before a level ended")
+    if (stats.get("game_over_on_death") or 0) < 1 and stats.get("game_over_observable"):
+        diag.append("misses observed API GAME_OVER terminal(s)")
+    if (stats.get("game_over_on_nonterminal") or 0) > 0:
+        diag.append("returns game_over on ordinary decision frame(s)")
+    if stats.get("outcome_errors"):
+        diag.append("outcome() raised errors")
+    return diag
+
+
+def _terminal_mismatch_text(item):
+    """What differed at one failed terminal-render check."""
+    where = f"L{item.get('level')} turn {item.get('turn')}"
+    cells = item.get("cells") or []
+    if not cells:
+        return f"{where}: {item.get('note') or 'modeled terminal != observed winning frame'}"
+    shown = "; ".join(f"({r},{c}) predicted {p} observed {o}" for r, c, p, o in cells)
+    more = int(item.get("n_cells", len(cells))) - len(cells)
+    return (f"{where}: {item.get('n_cells', len(cells))} claimed cell(s) differ: {shown}"
+            f"{f' (+{more} more)' if more > 0 else ''}")
+
+
+def _levels_label(levels):
+    levels = sorted(levels)
+    if not levels:
+        return ""
+    if len(levels) == 1:
+        return f" (L{levels[0]})"
+    return f" (L{levels[0]}-L{levels[-1]})"
+
+
+_FAIL = ("error", "fail", "fail_vacuous")
+
 try:
-    print("[auto-feedback] ran verifier checks equivalent to: python verify.py")
-    print(f"[auto-feedback] planner probe configured as: inline wmlib planner method={_PLAN_METHOD} "
-          f"(max_nodes={_PLAN_MAX_NODES}, wall_timeout_s={_PLAN_TIMEOUT_S:.1f}); "
-          "planner status is advisory and separate from verification.")
+    print("[auto-feedback] verify.py checks on the recorded transitions; planner search "
+          f"({_PLAN_METHOD}, max_nodes={_PLAN_MAX_NODES}, {_PLAN_TIMEOUT_S:.1f} s) runs when the "
+          "current level verifies.")
+    sys.stdout.flush()
+    # ---- verification (statuses are computed first; everything else is printed below) ----
     # Dynamics — simulate the model from s0 (init_state then thread transition()) and score how well it
     # reproduces the observed transitions. A correct, fully-identified model reaches 1.00 by simulation.
     v = wmlib.verify(world_model)
-    outcome_ok = None
     outcome_status = "unobserved"
     terminal_render_status = "unobserved"
     current_outcome_status = "unobserved"
@@ -284,7 +364,7 @@ try:
     current_outcome_stats = None
     errs = v.get("errors") or []
     n = v.get("n_changing", 0)
-    sim = v.get("simulation_accuracy")   # None when no graded transitions (defined for goal/plan blocks below)
+    sim = v.get("simulation_accuracy")   # None when no graded transitions
     dynamics_coverage_status = _coverage_status(v)
     current_key = wmlib.current_frame_key()
     current_level = current_key[0] if current_key is not None else None
@@ -299,8 +379,8 @@ try:
     )
     initial_render_display_status = (
         "fail_prior_level"
-        if initial_render_status in ("error", "fail", "fail_vacuous")
-        and current_initial_render_status in ("pass", "pass_partial", "pass_with_variant")
+        if initial_render_status in _FAIL
+        and current_initial_render_status in ("pass", "pass_partial")
         else initial_render_status
     )
     current_dynamics_status = _dynamics_status(current_stats, _level_errors(errs, current_level))
@@ -313,226 +393,58 @@ try:
     fd = v.get("first_divergence")
     all_dynamics_display_status = (
         "fail_prior_level"
-        if all_dynamics_status in ("error", "fail", "fail_vacuous")
+        if all_dynamics_status in _FAIL
         and current_dynamics_status in ("pass", "pass_partial")
         and fd and fd.get("level") != current_level
         else all_dynamics_status
     )
-    print("INITIAL_RENDER_METRICS:")
-    print(f"  accepted_level_start_accuracy = {_fmt(v.get('initial_render_accuracy'))} "
-          "<- render(init_state(observed_start, level)) match rate; checked independently of transition()")
-    print(f"  strict_level_start_accuracy = {_fmt(v.get('initial_render_strict_accuracy'))} "
-          "<- canonical render() exact full-grid match rate")
-    print(f"  level_starts_checked = {v.get('n_initial_render', 0)}")
-    if v.get("initial_render_unknown_used"):
-        print(f"  prediction_coverage = {_coverage_desc(v.get('initial_render_prediction_coverage'), v.get('initial_render_coverage_status'))}")
-        print(f"  known_cell_accuracy = {_fmt(v.get('initial_render_known_cell_accuracy'))}")
-    if v.get("initial_render_variant_used"):
-        print(f"  observation_variants_accepted = {v.get('initial_render_variant_used')} level start(s)")
-    if current_level is not None and current_stats:
-        print(f"  current_level = L{current_level}; status={current_initial_render_status}; "
-              f"coverage={current_stats.get('initial_render_coverage_status', 'unobserved')}")
-        if current_stats.get("initial_render_first_mismatch"):
-            print(f"  current_level_first_mismatch: {current_stats.get('initial_render_first_mismatch')}")
-    for e in (v.get("initial_render_errors") or [])[:3]:
-        print(f"  initial render error: {e}")
-    if errs:
-        print(f"⚠ your model raised {len(errs)} error(s) during verify (fix these first — they make "
-              "accuracy read as 0/None):")
-        for e in errs[:5]:
-            print(f"    {e}")
-    if not n:
-        # No graded transitions to validate transition() against — BUT outcome() may still be
-        # falsifiable: a level solved in one action has a recorded winning action (solved.json) and a
-        # true terminal, so we fall through to the outcome check instead of exiting.
-        print(f"DYNAMICS_METRICS: no graded transitions observed yet ({v.get('n_total', 0)} "
-              "transitions, all no-op) — can't validate transition() until an action changes the grid.")
-        if v.get("archived_attempts"):
-            print(f"  archived_reset_evidence_not_replay_scored = "
-                  f"{v.get('archived_attempts', 0)} attempt(s), "
-                  f"{v.get('archived_transitions', 0)} transition(s), "
-                  f"{v.get('archived_observed_changed', 0)} observed-changing")
-    else:
-        print("DYNAMICS_METRICS:")
-        if v.get("variant_used") or _uses_unknown(v):
-            print(f"  accepted_transition_accuracy (simulation_accuracy) = {_fmt(sim)} "
-                  "<- graded transition match rate after bounded observation_variants and UNKNOWN masking")
-            print(f"  strict_transition_accuracy = {_fmt(v.get('strict_simulation_accuracy'))} "
-                  "<- canonical render() exact full-grid match rate with no variants/UNKNOWN masking")
-        else:
-            print(f"  exact_transition_accuracy (simulation_accuracy) = {_fmt(sim)} "
-                  "<- exact full-grid match rate over graded observed transitions; drive to 1.00")
-        if v.get("variant_used"):
-            print(f"  observation_variants_accepted = {v.get('variant_used')} transition(s) "
-                  f"(limit {v.get('variant_limit')})")
-        if _uses_unknown(v):
-            print(f"  prediction_coverage = {_coverage_desc(v.get('prediction_coverage'), dynamics_coverage_status)}")
-            print(f"  known_cell_accuracy = {_fmt(v.get('known_cell_accuracy'))} "
-                  "<- per-cell agreement over claimed cells")
-            print(f"  unknown_used = {v.get('unknown_used', 0)} transition(s); "
-                  f"unknown_cell_rate = {_fmt(v.get('unknown_cell_rate'))}")
-        print(f"  transition_replay = matched {v.get('n_matched', 0)} / evaluated {n} / "
-              f"observed {v.get('n_total', 0)} current-attempt transitions")
-        if v.get("n_joint_noop"):
-            print(f"  jointly_unchanged_noops_omitted = {v.get('n_joint_noop', 0)}; "
-                  f"false_changes_on_observed_noops = {v.get('n_false_change_on_noop', 0)}")
-        if v.get("archived_attempts"):
-            print(f"  archived_reset_evidence_not_replay_scored = "
-                  f"{v.get('archived_attempts', 0)} attempt(s), "
-                  f"{v.get('archived_transitions', 0)} transition(s), "
-                  f"{v.get('archived_observed_changed', 0)} observed-changing")
-        cell = v.get("cell_accuracy")
-        if cell is not None:
-            print(f"  cell_accuracy_diagnostic = {_fmt(cell)} "
-                  "<- strict full-grid per-cell agreement; UNKNOWN counts as non-matching")
-        pl = {k: lv.get("simulation_accuracy") for k, lv in (v.get("per_level") or {}).items()}
-        if pl:
-            label = "per_level_accepted_transition_accuracy" if (v.get("variant_used") or _uses_unknown(v)) else "per_level_exact_transition_accuracy"
-            print(f"  {label}: " + ", ".join(f"L{k}={_fmt(val)}" for k, val in sorted(pl.items())))
-        if current_level is not None:
-            if current_stats:
-                cur_sim = current_stats.get("simulation_accuracy")
-                print(f"  current_level = L{current_level}; accuracy={_fmt(cur_sim)}; "
-                      f"matched={current_stats.get('n_matched', 0)}/"
-                      f"evaluated={current_stats.get('n_changing', 0)}/"
-                      f"observed={current_stats.get('n_total', 0)}")
-                if _uses_unknown(current_stats):
-                    cur_cov_status = _coverage_status(current_stats)
-                    print(f"  current_level_coverage = "
-                          f"{_coverage_desc(current_stats.get('prediction_coverage'), cur_cov_status)}")
-                cfd = current_stats.get("first_divergence")
-                if cfd and current_dynamics_status in ("error", "fail", "fail_vacuous"):
-                    print(f"  current_level_first_divergence: {_first_divergence_label(cfd)}")
-            else:
-                print(f"  current_level = L{current_level}; no observed transitions yet")
-        if fd and all_dynamics_display_status == "fail_prior_level":
-            print(f"  prior_level_first_divergence: {_first_divergence_label(fd)}")
-            print("    -> current level dynamics pass, so planner advice below may still be useful; "
-                  "repair the prior-level mismatch when it becomes relevant.")
-        elif fd and all_dynamics_status in ("error", "fail", "fail_vacuous"):
-            print(f"  first divergence: {_first_divergence_label(fd)}")
-            print("    -> fix init_state/transition here: encode the hidden state this transition reveals "
-                  "(a counter, a learned palette edge, a mover's phase), or correct the rule.")
-    for e in (v.get("variant_errors") or [])[:3]:
-        print(f"  observation_variants issue: {e}")
 
-    # Outcome — necessary-not-sufficient: a perfect transition() with a wrong terminal status scores poorly.
-    # Runs even with zero graded transitions (a one-action solved level is still falsifiable).
+    # Outcome — necessary-not-sufficient: a perfect transition() with a wrong terminal status scores
+    # poorly. Runs even with zero graded transitions (a one-action solved level is still falsifiable).
+    gv = {}
+    outcome_check_error = None
     try:
         gv = wmlib.verify_outcome(world_model)
         if not gv.get("outcome_observable"):
             lc_false = gv.get("level_complete_on_nonterminal") or 0
             go_false = gv.get("game_over_on_nonterminal") or 0
             if lc_false or go_false or gv.get("outcome_errors"):
-                outcome_ok = False
                 outcome_status = "fail"
-                print("OUTCOME_METRICS: ⚠ no terminal evidence observed yet, but outcome() already "
-                      "misfires or raises on observed decision frames.")
-            else:
-                print("OUTCOME_METRICS: no level_complete or GAME_OVER terminal observed yet — "
-                      "transition dynamics may verify before the goal/hazard rule is known. Can't "
-                      "verify terminal statuses until a level ends or GAME_OVER occurs; keep "
-                      "objective/hazard hypotheses open in notes/world_model.md.")
         elif gv.get("outcome_ok"):
-            outcome_ok = True
             outcome_status = "pass"
-            print("OUTCOME_METRICS: outcome() verified on observed terminal evidence "
-                  f"({gv['n_level_complete_terminal']} level_complete, "
-                  f"{gv['n_game_over_terminal']} game_over), never on non-terminals.")
         else:
-            outcome_ok = False
             outcome_status = "fail"
-            diag = []
-            if (gv.get("level_complete_on_terminal") or 0) < 1 and gv.get("level_complete_observable"):
-                diag.append("misses observed level_complete terminal(s)")
-            if (gv.get("level_complete_on_nonterminal") or 0) > 0:
-                diag.append("returns level_complete before a level ended")
-            if (gv.get("game_over_on_death") or 0) < 1 and gv.get("game_over_observable"):
-                diag.append("misses observed API GAME_OVER terminal(s)")
-            if (gv.get("game_over_on_nonterminal") or 0) > 0:
-                diag.append("returns game_over on ordinary decision frame(s)")
-            if gv.get("outcome_errors"):
-                diag.append("outcome() raised errors")
-            print("OUTCOME_METRICS: ⚠ outcome() status wrong: "
-                  f"post-winning-action level_complete={_fmt(gv.get('level_complete_on_terminal'))} (want 1.00 when observed), "
-                  f"decision-state false level_complete={_fmt(gv.get('level_complete_on_nonterminal'))} (want 0.00), "
-                  f"post-fatal-action game_over={_fmt(gv.get('game_over_on_death'))} (want 1.00 when observed), "
-                  f"decision-state false game_over={_fmt(gv.get('game_over_on_nonterminal'))} (want 0.00). "
-                  + "; ".join(diag) + ".")
-            for kind, lvl, t in gv.get("misfires", [])[:5]:
-                print(f"    {_misfire_desc(kind)}: L{lvl} turn {t}")
-        for e in (gv.get("outcome_errors") or [])[:3]:
-            print(f"OUTCOME_METRICS: {e}")
         # Render bridge: the modeled terminal (transition(s_pre, winning_action)) must also look like
-        # the observed winning frame (the goal-reached frame the engine returned, recorded as a
-        # terminal event). render_exact<1.0 = your win is modeled but doesn't reproduce the real
-        # winning pixels — reconcile transition()/render() at the winning action.
+        # the observed winning frame (the goal-reached frame the engine returned).
         tre = gv.get("terminal_render_exact")
         terminal_coverage_status = _coverage_status(
             gv, key="terminal_render_prediction_coverage", status_key="terminal_render_coverage_status")
-        if gv.get("terminal_render_variant_used") or gv.get("terminal_render_unknown_used"):
+        if gv.get("terminal_render_unknown_used"):
             terminal_render_status = (
                 "fail_vacuous" if terminal_coverage_status == "vacuous" else
-                ("pass_with_variant" if gv.get("terminal_render_variant_used") else "pass_with_unknown")
+                "pass_with_unknown"
             )
-            bits = []
-            if gv.get("terminal_render_variant_used"):
-                bits.append(f"observation_variants on {gv.get('terminal_render_variant_used')} terminal(s)")
-            if gv.get("terminal_render_unknown_used"):
-                bits.append(f"UNKNOWN cells on {gv.get('terminal_render_unknown_used')} terminal(s)")
-            print(f"OUTCOME_METRICS: terminal render accepted with {' and '.join(bits)}; "
-                  f"strict_exact={_fmt(gv.get('terminal_render_strict_exact'))}, "
-                  f"coverage={_coverage_desc(gv.get('terminal_render_prediction_coverage'), terminal_coverage_status)}, "
-                  f"known_cell={_fmt(gv.get('terminal_render_known_cell'))}, "
-                  f"canonical_cell={_fmt(gv.get('terminal_render_cell'))}.")
         if tre is not None and (tre < 1.0 or terminal_coverage_status == "vacuous"):
             terminal_render_status = "fail"
-            print(f"OUTCOME_METRICS: terminal render exact={_fmt(tre)} (want 1.00), "
-                  f"coverage={_coverage_desc(gv.get('terminal_render_prediction_coverage'), terminal_coverage_status)}, "
-                  f"cell={_fmt(gv.get('terminal_render_cell'))} — modeled terminal != observed winning frame.")
         elif tre is not None and terminal_render_status == "unobserved":
             terminal_render_status = "pass_partial" if terminal_coverage_status == "partial" else "pass"
-        for e in (gv.get("variant_errors") or [])[:3]:
-            print(f"OUTCOME_METRICS: observation_variants issue: {e}")
         current_outcome_stats = _level_stats(gv, current_level)
         current_outcome_status = _outcome_level_status(current_outcome_stats)
         current_terminal_render_status = _terminal_render_level_status(current_outcome_stats)
-        if current_level is not None and current_outcome_stats:
-            cur_lc = current_outcome_stats.get("level_complete_on_terminal")
-            cur_go = current_outcome_stats.get("game_over_on_death")
-            print(f"OUTCOME_METRICS: current_level = L{current_level}; "
-                  f"outcome_status={current_outcome_status}; "
-                  f"terminal_render_status={current_terminal_render_status}; "
-                  f"level_complete_terminal={_fmt(cur_lc)}; game_over_terminal={_fmt(cur_go)}")
     except Exception as e:
         outcome_status = "error"
         terminal_render_status = "error"
         current_outcome_status = "error"
         current_terminal_render_status = "error"
-        print(f"  (outcome check skipped: {type(e).__name__}: {e})")
+        outcome_check_error = f"{type(e).__name__}: {e}"
+        gv = {}
 
-    try:
-        deaths = wmlib.death_events()
-        if deaths:
-            print(f"  GAME_OVER evidence: {len(deaths)} fatal action(s) observed outside normal transitions")
-            for ev in deaths[-3:]:
-                rc = "" if ev.get("row") is None else f" at ({ev.get('row')},{ev.get('col')})"
-                print(f"    L{ev.get('level')} turn {ev.get('turn')} {ev.get('action')}{rc} -> GAME_OVER; "
-                      "model/planner should avoid equivalent fatal edges")
-    except Exception as e:
-        print(f"  (GAME_OVER evidence check skipped: {type(e).__name__}: {e})")
-
-    try:
-        print(wmlib.format_game_over_action_report(wmlib.game_over_action_report(world_model)))
-    except Exception as e:
-        print(f"MODEL_GAME_OVER_ACTIONS: check skipped ({type(e).__name__}: {e})")
-
-    if current_initial_render_status in ("error", "fail", "fail_vacuous"):
+    if current_initial_render_status in _FAIL:
         focus_kind = "repair"
         focus_label = "current_level_initial_render"
         focus_reason = ("render(init_state(observed_start, level)) does not reproduce the current level's "
                         "initial observation, so transition and planner state start from the wrong representation")
-    elif current_dynamics_status in ("error", "fail", "fail_vacuous"):
+    elif current_dynamics_status in _FAIL:
         focus_kind = "repair"
         focus_label = "current_level_dynamics"
         focus_reason = ("transition/init_state/render mismatch or vacuous UNKNOWN render on the current "
@@ -541,7 +453,7 @@ try:
         focus_kind = "repair"
         focus_label = "current_level_outcome"
         focus_reason = "outcome() disagrees with current-level terminal or nonterminal evidence"
-    elif current_terminal_render_status in ("error", "fail", "fail_vacuous"):
+    elif current_terminal_render_status in _FAIL:
         focus_kind = "repair"
         focus_label = "current_level_terminal_render"
         focus_reason = ("outcome() may say level_complete on the current level, but modeled terminal "
@@ -554,11 +466,11 @@ try:
         focus_kind = "next"
         focus_label = "explore_current_level"
         focus_reason = "current level has no graded transition evidence yet; older-level mismatch remains visible"
-    elif all_dynamics_status in ("error", "fail", "fail_vacuous"):
+    elif all_dynamics_status in _FAIL:
         focus_kind = "next"
         focus_label = "plan_or_act_on_current_level"
         focus_reason = "current-level dynamics pass; older-level mismatch remains visible for later repair"
-    elif outcome_status in ("error", "fail") or terminal_render_status in ("error", "fail", "fail_vacuous"):
+    elif outcome_status in ("error", "fail") or terminal_render_status in _FAIL:
         focus_kind = "next"
         focus_label = "plan_or_act_on_current_level"
         focus_reason = ("current-level checks are not falsified; older-level outcome/terminal-render "
@@ -567,31 +479,174 @@ try:
         focus_kind = "next"
         focus_label = "plan_or_act"
         focus_reason = "verified channels are pass or not yet falsifiable"
-    print("VERIFIER_TRIAGE:")
-    print(f"  CURRENT_LEVEL_INITIAL_RENDER_STATUS: {current_initial_render_status}")
-    print(f"  ALL_LEVELS_INITIAL_RENDER_STATUS: {initial_render_display_status}")
-    print(f"  CURRENT_LEVEL_DYNAMICS_STATUS: {current_dynamics_status}")
-    print(f"  ALL_LEVELS_DYNAMICS_STATUS: {all_dynamics_display_status}")
-    print(f"  CURRENT_LEVEL_OUTCOME_STATUS: {current_outcome_status}")
-    print(f"  CURRENT_LEVEL_TERMINAL_RENDER_STATUS: {current_terminal_render_status}")
-    print(f"  OUTCOME_STATUS: {outcome_status}")
-    print(f"  TERMINAL_RENDER_STATUS: {terminal_render_status}")
-    if focus_kind == "repair":
-        print(f"  REPAIR_FOCUS: {focus_label}")
-    else:
-        print(f"  NEXT_STEP_FOCUS: {focus_label}")
-    print(f"  FOCUS_REASON: {focus_reason}")
 
-    current_initial_allows_planning = current_initial_render_status in (
-        "pass", "pass_partial", "pass_with_variant")
+    # ---- report: the current level first, every other level condensed ----
+    # Errors on the current level lead; the list stays capped.
+    current_errors = _level_errors(errs, current_level)
+    all_errors = (current_errors + [e for e in errs if e not in current_errors])[:5]
+    all_errors += [e for e in (gv.get("outcome_errors") or [])[:3]]
+    for e in (v.get("initial_render_errors") or [])[:3]:
+        all_errors.append(f"initial render: {e}")
+    if all_errors:
+        print(f"⚠ your model raised error(s) during verify (fix these first — they make accuracy "
+              "read as 0/None):")
+        for e in all_errors:
+            print(f"    {e}")
+    if outcome_check_error:
+        print(f"  (outcome check skipped: {outcome_check_error})")
+
+    misfires = [m for m in (gv.get("misfires") or [])]
+    terminal_mismatches = gv.get("terminal_render_mismatches") or []
+    per = v.get("per_level") or {}
+
+    if current_level is not None:
+        print(f"CURRENT_LEVEL: L{current_level}")
+        line = f"  CURRENT_LEVEL_INITIAL_RENDER_STATUS: {current_initial_render_status}"
+        if current_initial_render_status == "fail_vacuous":
+            line += " — render() claimed no cell"
+        elif current_stats and current_initial_render_status in _FAIL \
+                and current_stats.get("initial_render_first_mismatch"):
+            line += f" — {current_stats.get('initial_render_first_mismatch')}"
+        elif current_stats and current_initial_render_status == "pass_partial":
+            line += (f" (coverage {_fmt(current_stats.get('initial_render_prediction_coverage'))}; "
+                     "unclaimed cells are not checked)")
+        print(line)
+
+        line = f"  CURRENT_LEVEL_DYNAMICS_STATUS: {current_dynamics_status}"
+        if not current_stats or not current_stats.get("n_total"):
+            line += " — no recorded transition on this level yet"
+        elif not current_stats.get("n_changing"):
+            line += (f" — no graded transition on this level yet "
+                     f"({current_stats.get('n_total', 0)} recorded, none changed the grid)")
+        else:
+            line += (f" — matched {current_stats.get('n_matched', 0)} / "
+                     f"evaluated {current_stats.get('n_changing', 0)} / "
+                     f"observed {current_stats.get('n_total', 0)} transitions")
+            if current_dynamics_status == "fail_vacuous":
+                line += "; render() claimed no cell"
+            elif _uses_unknown(current_stats) and current_dynamics_status != "error":
+                line += ("; coverage "
+                         + _coverage_desc(current_stats.get("prediction_coverage"),
+                                          _coverage_status(current_stats)))
+        print(line)
+        cfd = (current_stats or {}).get("first_divergence")
+        if cfd and current_dynamics_status in _FAIL:
+            print(f"    first divergence: {_first_divergence_label(cfd)}")
+            if current_dynamics_status != "fail_vacuous":
+                print("    -> fix init_state/transition here: encode the hidden state this transition reveals "
+                      "(a counter, a learned palette edge, a mover's phase), or correct the rule.")
+
+        line = f"  CURRENT_LEVEL_OUTCOME_STATUS: {current_outcome_status}"
+        cos = current_outcome_stats or {}
+        if current_outcome_status == "unobserved":
+            line += " — no level end or GAME_OVER recorded on this level"
+        elif current_outcome_status == "pass":
+            line += (f" ({cos.get('n_level_complete_terminal', 0)} level_complete, "
+                     f"{cos.get('n_game_over_terminal', 0)} game_over terminal(s) on this level)")
+        elif current_outcome_status == "fail":
+            diag = _outcome_diag(cos)
+            if diag:
+                line += " — outcome() " + "; ".join(diag)
+        print(line)
+        if current_outcome_status == "fail":
+            for kind, lvl, t in [m for m in misfires if m[1] == current_level
+                                 and m[0] != "terminal-render"][:3]:
+                print(f"    {_misfire_desc(kind)}: L{lvl} turn {t}")
+
+        line = f"  CURRENT_LEVEL_TERMINAL_RENDER_STATUS: {current_terminal_render_status}"
+        if current_terminal_render_status in ("pass_partial", "pass_with_unknown"):
+            line += (f" (coverage {_fmt(cos.get('terminal_render_prediction_coverage'))}; "
+                     "unclaimed cells are not checked)")
+        print(line)
+        if current_terminal_render_status in _FAIL:
+            for item in [m for m in terminal_mismatches if m.get("level") == current_level][:1]:
+                print(f"    {_terminal_mismatch_text(item)}")
+
+    # Every recorded level (the current one included) on one line; detail only where an OLDER level
+    # fails, and then only the first failure per channel.
+    dyn = f"DYNAMICS_STATUS: {all_dynamics_display_status}"
+    if not n:
+        dyn += f" (no graded transitions yet; {v.get('n_total', 0)} recorded)"
+    else:
+        dyn += (f" (simulation_accuracy {_fmt(sim)}: matched {v.get('n_matched', 0)} / evaluated {n} / "
+                f"observed {v.get('n_total', 0)} transitions")
+        failing = [(k, lv.get("simulation_accuracy")) for k, lv in sorted(per.items())
+                   if lv.get("simulation_accuracy") is not None and lv.get("simulation_accuracy") < 0.999]
+        if failing:
+            dyn += "; failing: " + ", ".join(f"L{k}={_fmt(val)}" for k, val in failing[:6])
+            if len(failing) > 6:
+                dyn += f" (+{len(failing) - 6} more)"
+        if _uses_unknown(v) and all_dynamics_status != "error":
+            dyn += f"; coverage {_fmt(v.get('prediction_coverage'))} {dynamics_coverage_status}"
+        dyn += ")"
+    out = f"OUTCOME_STATUS: {outcome_status}"
+    if outcome_status == "pass":
+        out += (f" ({gv.get('n_level_complete_terminal', 0)} level_complete, "
+                f"{gv.get('n_game_over_terminal', 0)} game_over terminal(s))")
+    all_levels = set(per) | set((gv.get("per_level") or {}))
+    print(f"ALL_LEVELS{_levels_label(all_levels)}: INITIAL_RENDER_STATUS: {initial_render_display_status}; "
+          f"{dyn}; {out}; TERMINAL_RENDER_STATUS: {terminal_render_status}")
+    if initial_render_status in _FAIL:
+        for k, lv in sorted(per.items()):
+            if k != current_level and lv.get("initial_render_first_mismatch"):
+                print(f"  first older-level initial-render mismatch: L{k}: "
+                      f"{lv.get('initial_render_first_mismatch')}")
+                break
+    older_fd = next((lv.get("first_divergence") for k, lv in sorted(per.items())
+                     if k != current_level and lv.get("first_divergence")), None)
+    if older_fd and all_dynamics_status in _FAIL:
+        print(f"  first older-level divergence: {_first_divergence_label(older_fd)}")
+    if outcome_status == "fail":
+        older = [m for m in misfires if m[1] != current_level and m[0] != "terminal-render"]
+        if older:
+            kind, lvl, t = older[0]
+            more = f" (+{len(older) - 1} more)" if len(older) > 1 else ""
+            print(f"  first older-level outcome misfire: {_misfire_desc(kind)}: L{lvl} turn {t}{more}")
+    if terminal_render_status in _FAIL:
+        older = [m for m in terminal_mismatches if m.get("level") != current_level]
+        if older:
+            more = f" (+{len(older) - 1} more level(s))" if len(older) > 1 else ""
+            print(f"  first older-level terminal-render mismatch: {_terminal_mismatch_text(older[0])}{more}")
+        elif not terminal_mismatches and gv.get("terminal_render_exact") is not None:
+            print(f"  terminal render exact={_fmt(gv.get('terminal_render_exact'))} (want 1.00), "
+                  f"cell={_fmt(gv.get('terminal_render_cell'))} — modeled terminal != observed winning frame")
+    if v.get("archived_attempts"):
+        print(f"  archived RESET attempts are not replay-scored: {v.get('archived_attempts', 0)} attempt(s), "
+              f"{v.get('archived_transitions', 0)} transition(s)")
+
+    try:
+        deaths = wmlib.death_events()
+        if deaths:
+            print(f"GAME_OVER evidence: {len(deaths)} fatal action(s) observed outside normal transitions")
+            for ev in deaths[-3:]:
+                rc = "" if ev.get("row") is None else f" at ({ev.get('row')},{ev.get('col')})"
+                # attempt_turn = the frame of that attempt the fatal action was committed from;
+                # older records only carry the cumulative per-level action count.
+                if ev.get("attempt_turn") is not None:
+                    where = f"from the turn {ev.get('attempt_turn')} frame of its attempt"
+                else:
+                    where = f"after {ev.get('turn')} action(s) on the level"
+                print(f"  L{ev.get('level')} {ev.get('action')}{rc} {where} -> GAME_OVER; "
+                      "model/planner should avoid equivalent fatal edges")
+    except Exception as e:
+        print(f"  (GAME_OVER evidence check skipped: {type(e).__name__}: {e})")
+
+    try:
+        print(wmlib.format_game_over_action_report(wmlib.game_over_action_report(world_model)))
+    except Exception as e:
+        print(f"MODEL_GAME_OVER_ACTIONS: check skipped ({type(e).__name__}: {e})")
+
+    print(f"{'REPAIR_FOCUS' if focus_kind == 'repair' else 'NEXT_STEP_FOCUS'}: {focus_label} — {focus_reason}")
+
+    current_initial_allows_planning = current_initial_render_status in ("pass", "pass_partial")
     current_level_ready = current_dynamics_status in ("pass", "pass_partial")
     history_ready = current_dynamics_status == "unobserved" and all_dynamics_status in ("pass", "pass_partial")
     current_outcome_allows_planning = current_outcome_status not in ("error", "fail")
-    current_terminal_allows_planning = current_terminal_render_status not in ("error", "fail", "fail_vacuous")
+    current_terminal_allows_planning = current_terminal_render_status not in _FAIL
     prior_outcome_warning = (
         current_outcome_allows_planning
         and (outcome_status in ("error", "fail")
-             or terminal_render_status in ("error", "fail", "fail_vacuous"))
+             or terminal_render_status in _FAIL)
     )
     planner_ready = (
         (current_level_ready or history_ready)
@@ -600,117 +655,100 @@ try:
         and current_terminal_allows_planning
     )
     if planner_ready:
+        # The verification report above must survive a planner that runs into the outer timeout.
+        sys.stdout.flush()
         pr = _planner_probe()
         elapsed = pr.get("elapsed_s", 0.0)
-        print("PLANNER_PROBE:")
-        print(f"  PLANNER_METHOD: {_PLAN_METHOD}")
-        print(f"  PLANNER_MAX_NODES: {_PLAN_MAX_NODES}")
-        print(f"  PLANNER_WALL_TIMEOUT_S: {_PLAN_TIMEOUT_S:.1f}")
-        print(f"  PLANNER_ASSUMPTIONS: current_level_dynamics_status={current_dynamics_status}, "
-              f"current_level_initial_render_status={current_initial_render_status}, "
-              f"current_level_outcome_status={current_outcome_status}, "
-              f"current_level_terminal_render_status={current_terminal_render_status}, "
-              f"all_levels_dynamics_status={all_dynamics_display_status}, "
-              f"all_levels_outcome_status={outcome_status}, "
-              f"all_levels_terminal_render_status={terminal_render_status}")
-        if current_outcome_status == "unobserved":
-            print("  OUTCOME_CONFIDENCE: unobserved — dynamics verification does not by itself confirm the goal or hazard rule.")
-        if prior_outcome_warning:
-            print("  PRIOR_LEVEL_WARNINGS: older-level outcome/terminal-render mismatch exists; "
-                  "planner advice below is current-level-only advisory.")
-        print(f"  command_run = inline wmlib planner method={_PLAN_METHOD} "
-              f"(max_nodes={_PLAN_MAX_NODES}, wall_timeout_s={_PLAN_TIMEOUT_S:.1f})")
-        print(f"  comparable_manual_check = TYCHO_PLAN_MAX_NODES={_PLAN_MAX_NODES} python plan.py {_PLAN_METHOD}")
-        if pr.get("action_count") is not None:
-            print(f"  initial_action_count = {pr['action_count']}")
-        if pr.get("action_error"):
-            print(f"  initial_action_count_error = {pr['action_error']}")
+        print(f"PLANNER_PROBE: {_PLAN_METHOD} from the current state "
+              f"(max_nodes={_PLAN_MAX_NODES}, timeout {pr.get('limit_s', _PLAN_TIMEOUT_S):.1f} s)")
         diag = pr.get("planner_diagnostics") or {}
+        search = ""
         if diag.get("expanded_nodes") is not None:
-            print(f"  PLANNER_EXPANDED_NODES: {diag.get('expanded_nodes')}")
-            print(f"  PLANNER_FRONTIER_REMAINING: {diag.get('frontier_remaining')}")
-            print(f"  PLANNER_SEEN_STATES: {diag.get('seen_states')}")
-        if diag.get("errors"):
-            print("  PLANNER_MODEL_ERRORS:")
-            for err in diag.get("errors", [])[:5]:
-                print(f"    {err}")
-        _print_subgoal_diagnostics(pr.get("subgoal_diagnostics"))
+            search = (f", expanded={diag.get('expanded_nodes')}, seen={diag.get('seen_states')}, "
+                      f"frontier_remaining={diag.get('frontier_remaining')}")
         status = pr.get("status")
         if status == "found":
             plan = pr.get("plan") or []
             if not plan:
-                print(f"  PLANNER_STATUS: already_at_level_complete")
-                print(f"  status = already_at_level_complete according to outcome() (elapsed_s={elapsed:.2f})")
+                print(f"  PLANNER_STATUS: already_at_level_complete according to outcome() "
+                      f"(elapsed_s={elapsed:.2f})")
             else:
-                acts = ", ".join(_compact_action(p) for p in plan[:8])
-                first = plan[0]
-                print("  PLANNER_STATUS: plan_found")
+                shown = plan[:_PLAN_SHOWN_ACTIONS]
+                acts = ", ".join(_compact_action(p) for p in shown)
+                print(f"  PLANNER_STATUS: plan_found (length={len(plan)}, elapsed_s={elapsed:.2f}{search})")
                 print(f"  PLANNER_PLAN_LEN: {len(plan)}")
-                print(f"  PLANNER_FIRST_ACTION: {_compact_action(first)}")
-                if first.get("row") is not None:
-                    print(f"  PLANNER_FIRST_ACTION_ROW: {first.get('row')}")
-                    print(f"  PLANNER_FIRST_ACTION_COL: {first.get('col')}")
-                print(f"  status = plan_found (elapsed_s={elapsed:.2f}, length={len(plan)})")
-                print(f"  first_actions = {acts}{' ...' if len(plan) > 8 else ''}")
-                print("  recommendation = candidate first action; commit it only if still legal in the current frame, then re-observe and re-plan")
+                print(f"  PLANNER_FIRST_ACTION: {_compact_action(plan[0])}")
+                print(f"  first_actions = {acts}"
+                      + (f" ... (+{len(plan) - len(shown)} more; python plan.py prints the whole plan)"
+                         if len(plan) > len(shown) else ""))
         elif status == "no_plan_within_budget":
-            print("  PLANNER_STATUS: no_plan_within_budget")
-            print(f"  status = no_plan_within_budget (elapsed_s={elapsed:.2f})")
-            print("  interpretation = verifier metrics above are still valid; this can mean wrong outcome(), "
+            print(f"  PLANNER_STATUS: no_plan_within_budget (elapsed_s={elapsed:.2f}{search})")
+            print("  interpretation = the verification above still holds; this can mean wrong outcome(), "
                   "incomplete actions(), unseen or unencoded target/route/off-screen state, game_over current "
                   "state, insufficient budget, or planner/heuristic weakness")
         elif status == "no_plan_exhausted":
-            print("  PLANNER_STATUS: no_plan_exhausted")
-            print(f"  status = no_plan_exhausted (elapsed_s={elapsed:.2f})")
+            print(f"  PLANNER_STATUS: no_plan_exhausted (elapsed_s={elapsed:.2f}{search})")
             print("  interpretation = under the current verified model/action set, reachable states were exhausted "
                   "without level_complete; if the target/route/off-screen state is not fully grounded, explore or "
                   "encode that evidence before treating this as impossibility. If the model/action set is trusted, "
                   "consider RESET/backtracking or revise outcome()/actions() if this contradicts game evidence")
         elif status == "actions_error":
-            print("  PLANNER_STATUS: actions_error")
-            print(f"  status = actions_error (elapsed_s={elapsed:.2f})")
+            print(f"  PLANNER_STATUS: actions_error (elapsed_s={elapsed:.2f})")
             print("  interpretation = actions(state) must return full dicts "
                   "{\"action\":..., \"row\":..., \"col\":...}; fix actions() before trusting planner output")
         elif status == "timeout":
-            print("  PLANNER_STATUS: planner_timeout")
-            print(f"  status = planner_timeout (elapsed_s={elapsed:.2f})")
-            print("  interpretation = verifier metrics above are still valid; planner search or model code was too slow")
+            print(f"  PLANNER_STATUS: planner_timeout (elapsed_s={elapsed:.2f})")
+            print("  interpretation = the verification above still holds; the search did not finish within "
+                  "the automatic limit, which says nothing about whether a plan exists")
+        elif status == "memory_limit":
+            print(f"  PLANNER_STATUS: planner_memory_limit (elapsed_s={elapsed:.2f}, "
+                  f"rss_mb={pr.get('rss_mb', 0.0):.0f}, limit_mb={_PLAN_MAX_RSS_MB:.0f})")
+            print("  interpretation = the verification above still holds; the search was stopped at the "
+                  "automatic memory limit, which says nothing about whether a plan exists. Each search "
+                  "node keeps a State and its key, so a State without large arrays covers more nodes")
         elif status == "no_current_state":
-            print("  PLANNER_STATUS: no_current_state")
-            print(f"  status = no_current_state (elapsed_s={elapsed:.2f})")
+            print(f"  PLANNER_STATUS: no_current_state (elapsed_s={elapsed:.2f})")
         else:
-            print("  PLANNER_STATUS: planner_error")
-            print(f"  status = planner_error (elapsed_s={elapsed:.2f})")
+            print(f"  PLANNER_STATUS: planner_error (elapsed_s={elapsed:.2f})")
             print(f"  error = {pr.get('error')}")
             if pr.get("traceback_tail"):
                 print("  traceback_tail:")
                 for line in str(pr.get("traceback_tail")).splitlines()[-12:]:
                     print(f"    {line}")
+        if pr.get("action_error"):
+            print(f"  initial_action_count_error = {pr['action_error']}")
+        if diag.get("errors"):
+            print("  PLANNER_MODEL_ERRORS:")
+            for err in diag.get("errors", [])[:5]:
+                print(f"    {err}")
+        _print_subgoal_diagnostics(pr.get("subgoal_diagnostics"))
+        if current_outcome_status == "unobserved":
+            print("  OUTCOME_CONFIDENCE: unobserved — dynamics verification does not by itself confirm the goal or hazard rule.")
+        if prior_outcome_warning:
+            print("  PRIOR_LEVEL_WARNINGS: older-level outcome/terminal-render mismatch exists; "
+                  "the planner result relies on current-level checks only.")
     elif not current_initial_allows_planning:
-        print("PLANNER_PROBE:")
-        print("  PLANNER_STATUS: not_run_current_level_initial_render_failed")
-        print("  -> render(init_state()) is wrong or vacuous on the current level: repair the initial state representation before planning.")
+        print("PLANNER_PROBE: not run")
+        print("  PLANNER_STATUS: not_run_current_level_initial_render_failed — render(init_state()) is wrong "
+              "or vacuous on the current level")
     elif (current_level_ready or sim is not None and sim >= 0.999) and not current_outcome_allows_planning:
-        print("PLANNER_PROBE:")
-        print("  PLANNER_STATUS: not_run_current_level_outcome_failed")
-        print("  -> current-level dynamics verify, but outcome() is known wrong on current-level evidence: "
-              "fix outcome() before planning or committing planner actions.")
+        print("PLANNER_PROBE: not run")
+        print("  PLANNER_STATUS: not_run_current_level_outcome_failed — current-level dynamics verify, but "
+              "outcome() is known wrong on current-level evidence")
     elif (current_level_ready or sim is not None and sim >= 0.999) and not current_terminal_allows_planning:
-        print("PLANNER_PROBE:")
-        print("  PLANNER_STATUS: not_run_current_level_terminal_render_failed")
-        print("  -> current-level outcome may say level_complete, but modeled terminal render is wrong or vacuous.")
+        print("PLANNER_PROBE: not run")
+        print("  PLANNER_STATUS: not_run_current_level_terminal_render_failed — the modeled terminal render "
+              "is wrong or vacuous on the current level")
     elif current_dynamics_status == "fail_vacuous" or all_dynamics_status == "fail_vacuous":
-        print("PLANNER_PROBE:")
-        print("  PLANNER_STATUS: not_run_vacuous_prediction")
-        print("  -> render() claimed no cells with non-UNKNOWN values; this is not enough evidence for planner advice.")
+        print("PLANNER_PROBE: not run")
+        print("  PLANNER_STATUS: not_run_vacuous_prediction — render() claimed no cell")
     elif current_dynamics_status in ("error", "fail"):
-        print("PLANNER_PROBE:")
-        print("  PLANNER_STATUS: not_run_current_level_dynamics_failed")
-        print("  -> current-level dynamics are wrong: fix the current-level first divergence above, then re-verify.")
+        print("PLANNER_PROBE: not run")
+        print("  PLANNER_STATUS: not_run_current_level_dynamics_failed — fix the current-level first "
+              "divergence above")
     elif all_dynamics_status in ("error", "fail"):
-        print("PLANNER_PROBE:")
-        print("  PLANNER_STATUS: not_run_dynamics_failed")
-        print("  -> all-level simulation_accuracy < 1.00 and current level is not independently verified: fix the first divergence above (encode the missing hidden "
-              "state, or correct the transition rule), then re-verify.")
+        print("PLANNER_PROBE: not run")
+        print("  PLANNER_STATUS: not_run_dynamics_failed — the current level has no graded transition and "
+              "an older level fails; fix the first older-level divergence above")
 except Exception as e:
     print(f"verify crashed: {type(e).__name__}: {e}")

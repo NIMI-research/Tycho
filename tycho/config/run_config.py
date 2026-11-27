@@ -15,11 +15,13 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from tycho.config.settings import FALSY_STRINGS, TRUTHY_STRINGS
+
 
 @dataclass(frozen=True)
 class ConfigKey:
     """One configuration knob. `env` is the environment variable a subsystem reads; `default` is the
-    DOCUMENTED default (must match the subsystem's os.environ.get default — a test asserts this);
+    DOCUMENTED default (must match the subsystem's os.environ.get default);
     `section` groups keys in the config file and run manifest; `secret` redacts the value in the
     manifest (record set/unset, never the value); `cast` parses a config-file value to the env string."""
     env: str
@@ -27,18 +29,27 @@ class ConfigKey:
     default: str
     help: str
     secret: bool = False
+    boolean: bool = False
 
     def cast(self, v) -> str:
         """Config-file value (may be bool/int/str) -> the string form a subsystem's os.environ.get
-        expects. bools -> the canonical '1'/'' the _envbool/`in (...)` checks accept."""
+        expects. bools -> the canonical '1'/'0' the _envbool/`in (...)` checks accept. For keys
+        registered as `boolean`, boolean-like strings and 0/1 integers are normalised the same way,
+        so `yes`, "yes", `true`, `on` and `1` all enable the switch at every read site."""
         if isinstance(v, bool):
             return "1" if v else "0"
+        if self.boolean:
+            text = str(v).strip().lower()
+            if text in TRUTHY_STRINGS:
+                return "1"
+            if text in FALSY_STRINGS:
+                return "0"
         return str(v)
 
 
 # THE REGISTRY. Grouped by section. `default` mirrors the subsystem's os.environ.get default so the
 # snapshot can mark a field's provenance as 'default' when neither env nor file set it. Keep this in
-# sync with the call sites (test_config_registry asserts the env names are all real reads).
+# sync with the call sites.
 CONFIG_KEYS: list[ConfigKey] = [
     # ---- model / backend ----
     ConfigKey("LLM_BACKEND", "model", "openai", "anthropic | openai_responses | openai"),
@@ -47,81 +58,125 @@ CONFIG_KEYS: list[ConfigKey] = [
     ConfigKey("LLM_API_KEY", "model", "", "API key", secret=True),
     ConfigKey("ANTHROPIC_API_KEY", "model", "", "Anthropic key (anthropic backend)", secret=True),
     ConfigKey("OPENAI_API_KEY", "model", "", "OpenAI key (openai_responses backend)", secret=True),
-    ConfigKey("ANTHROPIC_THINKING", "model", "off", "off | enabled | adaptive"),
+    ConfigKey("ANTHROPIC_THINKING", "model", "off", "off | enabled | adaptive (adaptive adds the reasoning allowance to the output-token limit)"),
+    ConfigKey("ANTHROPIC_THINKING_DISPLAY", "model", "summarized", "summarized | omitted: whether adaptive thinking returns a readable summary"),
+    ConfigKey("ANTHROPIC_THINKING_PREFIX_MISMATCH", "model", "", "error | drop_block: treatment of replayed thinking blocks after earlier history changed (empty = field not sent)"),
     ConfigKey("ANTHROPIC_CACHE_TTL", "model", "", "optional Anthropic cache TTL"),
+    ConfigKey("ANTHROPIC_THINKING_BUDGET_TOKENS", "model", "", "thinking budget for ANTHROPIC_THINKING=enabled (empty = derived from max tokens)"),
+    ConfigKey("ANTHROPIC_BETA", "model", "", "optional beta header for Anthropic Messages API calls"),
     ConfigKey("LLM_EFFORT", "model", "", "reasoning effort (backend-level default)"),
+    # Registered after LLM_EFFORT on purpose: the short key `model.effort` matches the first key
+    # whose name after its prefix is `effort`, and that must stay LLM_EFFORT.
+    ConfigKey("ANTHROPIC_EFFORT", "model", "", "effort sent on Anthropic Messages API calls; overrides the per-call effort when set"),
     ConfigKey("LLM_HTTP_TIMEOUT", "model", "0", "per-call HTTP timeout s (0 = backend default)"),
     ConfigKey("LLM_RETRY_BUDGET_S", "model", "1200", "total retry/backoff budget per call (s)"),
-    ConfigKey("OPENAI_REASONING_CONTINUITY", "model", "", "Responses previous_response_id chaining"),
-    ConfigKey("OPENAI_STATELESS_REASONING", "model", "", "client-held encrypted-reasoning replay"),
+    ConfigKey("OPENAI_REASONING_CONTINUITY", "model", "", "Responses previous_response_id chaining", boolean=True),
+    ConfigKey("OPENAI_STATELESS_REASONING", "model", "", "client-held encrypted-reasoning replay", boolean=True),
+    ConfigKey("OPENAI_STRICT_TOOLS", "model", "", "send Responses function tools in strict mode (default: strict false)", boolean=True),
     # ---- reasoning / budgets ----
     ConfigKey("TYCHO_EFFORT", "reasoning", "medium", "Tycho effort (overrides LLM_EFFORT)"),
     ConfigKey(
         "TYCHO_MAX_TOKENS",
         "reasoning",
         "24000",
-        "base output-token budget; OpenAI Responses adds reasoning headroom",
+        "answer budget in output tokens; Responses calls and adaptive Messages thinking add a reasoning allowance",
     ),
     ConfigKey("TYCHO_MAX_TOKENS_RETRY", "reasoning", "0", "retry max_tokens (0 = same)"),
     ConfigKey("TYCHO_MAX_LLM_CALLS", "reasoning", "1100", "whole-game LLM-call ceiling"),
-    ConfigKey("TYCHO_MAX_INFERENCE_COST_PER_GAME", "reasoning", "0", "public-list USD-equivalent inference budget per game (0 = off)"),
-    ConfigKey("TYCHO_MAX_INFERENCE_COST_PER_LEVEL", "reasoning", "0", "public-list USD-equivalent inference budget per level (0 = off)"),
-    ConfigKey("TYCHO_MAX_TOOL_STEPS", "reasoning", "25", "cognitive tool calls/turn before forced action"),
-    ConfigKey("TYCHO_WALLCLOCK_BUDGET_SECONDS", "runtime", "0", "whole-run wall-clock guard"),
-    ConfigKey("TYCHO_PER_GAME_WALLCLOCK_BUDGET_SECONDS", "runtime", "0", "per-game wall-clock guard"),
-    ConfigKey("TYCHO_SANDBOX_RUNTIME", "runtime", "auto", "auto | docker | finch"),
+    ConfigKey("TYCHO_MAX_INFERENCE_COST_PER_GAME", "reasoning", "0", "list-price inference cost budget per game in USD (0 = off)"),
+    ConfigKey("TYCHO_MAX_INFERENCE_COST_PER_LEVEL", "reasoning", "0", "list-price inference cost budget per level in USD (0 = off)"),
+    ConfigKey(
+        "TYCHO_MAX_TEXT_ONLY_REPLIES",
+        "reasoning",
+        "8",
+        "consecutive replies without a tool call per decision before the action tool is forced (0 = unlimited)",
+    ),
+    ConfigKey(
+        "TYCHO_MAX_TOOL_STEPS",
+        "reasoning",
+        "25",
+        "ordinary actor calls/turn before a soft action reminder",
+    ),
+    ConfigKey(
+        "TYCHO_SANDBOX_RUNTIME",
+        "runtime",
+        "auto",
+        "auto | docker | bubblewrap | host | name of another Docker-compatible CLI such as "
+        "podman or finch",
+    ),
     ConfigKey("TYCHO_SANDBOX_IMAGE", "runtime", "tycho-python-sandbox:0.2", "workspace Python image"),
     # ---- orchestration ----
-    ConfigKey("TYCHO_MODE", "orchestration", "single", "single | orchestrator | trigger | no_world_model"),
+    ConfigKey(
+        "TYCHO_MODE",
+        "orchestration",
+        "single",
+        "single | orchestrator | trigger | no_world_model",
+    ),
     ConfigKey("TYCHO_AGENT_GRAPH", "orchestration", "", "declarative agent-graph JSON (set from orchestration.agents); recorded for provenance"),
-    ConfigKey("TYCHO_EDIT_FUNC", "orchestration", "", "add edit_function to world-model actors; builders always have it"),
+    ConfigKey("TYCHO_EDIT_FUNC", "orchestration", "", "add edit_function to world-model actors; builders always have it", boolean=True),
     ConfigKey("TYCHO_BUILDER_MAX_STEPS", "orchestration", "40", "builder subagent step budget"),
     ConfigKey("TYCHO_WM_MIN_COVERAGE", "orchestration", "0.75", "trigger-mode minimum prediction_coverage before dynamics are considered clean"),
+    ConfigKey("TYCHO_AUTO_PLAN_MAX_NODES", "orchestration", "50000", "node budget of the planner search run automatically after a world_model.py edit"),
+    ConfigKey("TYCHO_AUTO_PLAN_TIMEOUT_S", "orchestration", "30", "wall-clock limit in seconds of that automatic planner search"),
     # ---- vision / perception ----
-    ConfigKey("TYCHO_VISION", "vision", "1", "attach current-frame PNG each turn"),
+    ConfigKey("TYCHO_VISION", "vision", "1", "attach current-frame PNG each turn", boolean=True),
     ConfigKey("TYCHO_RENDER_SCALE", "vision", "", "px/cell override (empty = per-model profile)"),
     ConfigKey("TYCHO_TEXT_GRID", "vision", "full", "full | diff | none (in-prompt grid text)"),
     ConfigKey("TYCHO_GRID_FORMAT", "vision", "spaced_grid8", "grid text rendering format"),
     ConfigKey("TYCHO_TOOL_FLAVOR", "vision", "", "tool naming: claude|gemini|generic (auto if empty)"),
-    ConfigKey("TYCHO_ANIMATION_SUMMARY", "vision", "1", "summarize selected information-rich transition animations"),
-    ConfigKey("TYCHO_ANIMATION_SUMMARY_VIDEO", "vision", "1", "use video input for animation summaries when the served model supports it"),
+    ConfigKey("TYCHO_ANIMATION_SUMMARY", "vision", "1", "summarize selected information-rich transition animations", boolean=True),
+    ConfigKey("TYCHO_ANIMATION_NUMERIC_TEXT", "vision", "0", "show harness-computed animation verdicts (category labels, returned-to-start, per-frame changed-cell counts) in prompts, sequence results and the animation index", boolean=True),
+    ConfigKey("TYCHO_ANIMATION_SUMMARY_VIDEO", "vision", "1", "use video input for animation summaries when the served model supports it", boolean=True),
     ConfigKey("TYCHO_ANIMATION_SUMMARY_VIDEO_FORMAT", "vision", "images", "animation visual transport: images | jpeg_frames | gif"),
     ConfigKey("TYCHO_ANIMATION_SUMMARY_MAX_PER_LEVEL", "vision", "5", "max new animation-summary LLM calls per level"),
     ConfigKey("TYCHO_ANIMATION_EVIDENCE_KEEP_PER_LEVEL", "vision", "50", "recent animation-frame records kept on disk per level"),
     ConfigKey("TYCHO_ANIMATION_SUMMARY_MAX_KEYFRAMES", "vision", "6", "max selected keyframes in transient contact sheet"),
-    ConfigKey("TYCHO_ANIMATION_SUMMARY_INCLUDE_GAME_OVER", "vision", "1", "summarize selected GAME_OVER transition animations"),
+    ConfigKey("TYCHO_ANIMATION_SUMMARY_INCLUDE_GAME_OVER", "vision", "1", "summarize selected GAME_OVER transition animations", boolean=True),
     ConfigKey("TYCHO_ANIMATION_SUMMARY_MAX_TOKENS", "vision", "700", "max output tokens for transient animation summaries"),
     # ---- context / caching ----
-    ConfigKey("TYCHO_PROMPT_CACHING", "context", "1", "send Anthropic cache markers"),
+    ConfigKey("TYCHO_PROMPT_CACHING", "context", "1", "send Anthropic cache markers", boolean=True),
     ConfigKey("TYCHO_HISTORY", "context", "tail_evict", "tail_evict | truncate | collapse"),
     ConfigKey("TYCHO_GRID_KEEP", "context", "3", "turns of grid/image kept in context"),
     ConfigKey("TYCHO_IMAGE_KEEP", "context", "3", "images retained before tail-eviction"),
     ConfigKey("TYCHO_IMAGE_EVICT_MULT", "context", "2", "batched-eviction threshold multiplier"),
     ConfigKey("TYCHO_IMAGE_CAP", "context", "4", "HARD images/request cap (<= server limit)"),
     ConfigKey("TYCHO_TEXT_KEEP", "context", "0", "heavy text/tool blocks retained (0 = off for append-only history)"),
-    ConfigKey("TYCHO_EVICT_EACH_LLM_CALL", "context", "0", "trim tail-evict history before every intra-turn LLM call"),
-    ConfigKey("TYCHO_REASONING_KEEP", "context", "3", "raw_reasoning turns kept (Opus)"),
-    ConfigKey("TYCHO_CACHE_ROLLING_EVERY", "context", "1", "advance rolling cache point every N messages (0 = off)"),
-    ConfigKey("TYCHO_CONTEXT_EMERGENCY_COMPACTION", "context", "1", "compact history and retry on context-limit errors"),
+    ConfigKey("TYCHO_EVICT_EACH_LLM_CALL", "context", "0", "trim tail-evict history before every intra-turn LLM call", boolean=True),
+    ConfigKey("TYCHO_REASONING_KEEP", "context", "3", "replayable provider-reasoning turns kept"),
+    ConfigKey("TYCHO_CACHE_ROLLING_EVERY", "context", "1", "advance rolling cache breakpoint every N messages (0 = off)"),
+    ConfigKey("TYCHO_CACHE_FRONTIER", "context", "1", "place a cache breakpoint on the newest message (0 = off)", boolean=True),
+    ConfigKey("TYCHO_CONTEXT_EMERGENCY_COMPACTION", "context", "1", "compact history and retry on context-limit errors", boolean=True),
     ConfigKey("TYCHO_CONTEXT_EMERGENCY_SOFT_TOKENS", "context", "0", "proactive emergency compaction threshold; 0 = off"),
     ConfigKey("TYCHO_CONTEXT_EMERGENCY_KEEP_TURNS", "context", "6", "contiguous recent frame-turns retained in emergency compaction seed"),
     ConfigKey("TYCHO_CONTEXT_EMERGENCY_RECENT_ACTIONS", "context", "24", "recent actions retained in emergency compaction seed"),
     ConfigKey("TYCHO_CONTEXT_EMERGENCY_TOOL_RESULTS", "context", "4", "deprecated; context rescue now preserves a contiguous suffix instead of scattered tool snippets"),
     # ---- dev / misc ----
-    ConfigKey("TYCHO_META_REFLECT", "dev", "", "solicit harness/prompt feedback (dev only)"),
+    ConfigKey("TYCHO_META_REFLECT", "dev", "", "solicit harness/prompt feedback (dev only)", boolean=True),
     ConfigKey("RUN_HARDWARE", "dev", "", "operator-local runtime label"),
-    ConfigKey("LLM_LOG", "dev", "", "capture per-call I/O (set by --viz)"),
+    ConfigKey("LLM_LOG", "dev", "", "capture per-call I/O (set by --viz)", boolean=True),
 ]
 
-PUBLIC_CONFIG_KEYS = tuple(CONFIG_KEYS)
+# The keys recorded with a run.
+BUILTIN_CONFIG_KEYS = tuple(CONFIG_KEYS)
 
-# Deployments can extend the registry without changing the core configuration keys.
-try:
-    from tycho.config._config_extension import CONFIG_KEYS as _EXTENSION_CONFIG_KEYS
-except ModuleNotFoundError:
-    _EXTENSION_CONFIG_KEYS = []
-# Extension keys are prepended so an explicitly installed extension can retain its established names.
-CONFIG_KEYS[:0] = _EXTENSION_CONFIG_KEYS
+PLUGIN_ENV = "TYCHO_CONFIG_PLUGIN"
+
+
+def _plugin_config_keys() -> list[ConfigKey]:
+    """Keys registered by the module named in TYCHO_CONFIG_PLUGIN (its ``CONFIG_KEYS`` list).
+
+    An additional backend or observation channel registers its own switches here so that config
+    files can set them. Keys an extension registers are resolved by it.
+    """
+    name = os.environ.get(PLUGIN_ENV, "").strip()
+    if not name:
+        return []
+    import importlib
+
+    return list(getattr(importlib.import_module(name), "CONFIG_KEYS", []) or [])
+
+
+CONFIG_KEYS[:0] = _plugin_config_keys()
 
 _BY_ENV = {k.env: k for k in CONFIG_KEYS}
 _BY_SECTION: dict[str, list[ConfigKey]] = {}
@@ -174,13 +229,21 @@ def _flatten(cfg: dict) -> dict[str, object]:
     # round-trip) — it's read separately by resolve_orchestration() and consumed by the agent's
     # _build_agent_graph.
     orch = cfg.get("orchestration") or {}
+    if not isinstance(orch, dict):
+        raise SystemExit(
+            f"--config orchestration: expected a mapping of settings, got {type(orch).__name__}")
     if isinstance(orch, dict):
         sec_keys = _BY_SECTION.get("orchestration", [])
         for short, v in orch.items():
             if short == "agents":
                 continue
             if isinstance(v, (dict, list)):
-                continue
+                # Only `agents` carries structure. Any other nested value would otherwise be
+                # dropped without a trace, so the run would not be the one the file describes.
+                raise SystemExit(
+                    f"--config orchestration.{short}: nested values are not supported here "
+                    "(only `agents` may be a list/mapping). Known orchestration keys: "
+                    + ", ".join(sorted(k.env for k in sec_keys)))
             ck = _match_key("orchestration", short, sec_keys)
             if ck is None:
                 raise SystemExit(
@@ -191,8 +254,15 @@ def _flatten(cfg: dict) -> dict[str, object]:
     for section, keys in (cfg or {}).items():
         if section in ("env", "orchestration"):  # handled above
             continue
+        if keys is None:
+            continue  # an empty section header (`vision:` with nothing under it) sets nothing
         if not isinstance(keys, dict):
-            continue
+            # A scalar at the top level (e.g. `mode: single` outside `orchestration:`) matches no
+            # section and used to be ignored, silently running the default instead.
+            raise SystemExit(
+                f"--config {section}: top-level keys must be sections containing settings, got "
+                f"{type(keys).__name__} {keys!r}. Put the setting under its section ("
+                + ", ".join(sorted(_BY_SECTION)) + ") or in an `env:` block with the full name.")
         sec_keys = _BY_SECTION.get(section, [])
         for short, v in keys.items():
             ck = _match_key(section, short, sec_keys)
@@ -208,11 +278,14 @@ def _match_key(section: str, short: str, sec_keys: list[ConfigKey]) -> ConfigKey
     """Map a short config-file key (e.g. 'render_scale' in section 'vision') to its ConfigKey by
     comparing the short name to the env's tokens after the TYCHO_/LLM_ prefix."""
     want = short.lower().replace("-", "_")
+    suffix_matches: list[ConfigKey] = []
     for ck in sec_keys:
         toks = ck.env.lower().split("_", 1)[-1]  # drop the TYCHO_/LLM_ prefix
-        if toks == want or ck.env.lower() == want or ck.env.lower().endswith("_" + want):
+        if toks == want or ck.env.lower() == want:
             return ck
-    return None
+        if ck.env.lower().endswith("_" + want):
+            suffix_matches.append(ck)
+    return suffix_matches[0] if len(suffix_matches) == 1 else None
 
 
 def apply_config_file(path: str | Path) -> dict[str, str]:
@@ -319,14 +392,10 @@ _RECORDED_CONFIG_EXCLUDE = {
 }
 
 
-def recorded_config(
-    *,
-    file_applied: dict[str, str] | None = None,
-    api_protocol: str,
-    model: str,
-) -> dict:
-    """Resolve the stable, provider-neutral configuration recorded with a run."""
-    snapshot = _resolved_config(PUBLIC_CONFIG_KEYS, file_applied=file_applied)
+def recorded_config(*, file_applied: dict[str, str] | None = None) -> dict:
+    """Resolve the configuration recorded with a run: the built-in policy keys, without
+    credentials and operational settings."""
+    snapshot = _resolved_config(BUILTIN_CONFIG_KEYS, file_applied=file_applied)
     sections = snapshot["by_section"]
     for section in list(sections):
         entries = sections[section]
@@ -335,7 +404,4 @@ def recorded_config(
                 del entries[key]
         if not entries:
             del sections[section]
-    model_section = sections.setdefault("model", {})
-    model_section["LLM_BACKEND"] = {"value": api_protocol, "source": "resolved"}
-    model_section["LLM_MODEL"] = {"value": model, "source": "resolved"}
     return {"by_section": sections}

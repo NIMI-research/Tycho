@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arc-agi-3-tycho"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tycho: active abstraction with executable world models for ARC-AGI-3"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -48,5 +48,5 @@ tycho = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "tycho/config"]
+testpaths = ["tests"]
 norecursedirs = [".venv", "build", "results"]

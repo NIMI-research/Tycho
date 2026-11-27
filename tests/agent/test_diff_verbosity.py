@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,7 +18,7 @@ def _agent(diff: str) -> TychoAgent:
     agent.vision = False
     agent._last_action = "ACTION1"
     agent._mode_spec = SimpleNamespace(wm_variant="none")
-    agent.ws = SimpleNamespace(read_file=lambda *args, **kwargs: (
+    agent.ws = SimpleNamespace(dir=Path("workspace-not-on-disk"), read_file=lambda *args, **kwargs: (
         "684 cells changed; region [rows 3-62, cols 0-63]\n"
         "  0->5 rows 3-8, cols 2-20\n"
         "  5->0 rows 9-14, cols 2-20"

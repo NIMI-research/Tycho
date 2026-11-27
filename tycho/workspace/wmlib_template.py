@@ -9,11 +9,12 @@ world_model.py; this is the toolbox it imports.
   current_frame_key()           latest observed (level, turn)
   current_grid()                the latest observed grid (numpy HxW int16)
   current_state(model)          model's believed CURRENT state (simulates forward over observed actions)
-  frames() / transitions()      current-attempt grids / (prev,next,action) triples, as numpy
+  frames() / transitions()      current-attempt grids / exact (prev,next,action) records, as numpy
+  transition_index()            compact action/change metadata without embedding full grids
   attempts()                    prior reset-attempt roots; pass a root to frames()/transitions()
   death_events()                fatal actions preserved outside normal transitions
   terminal_events()             observed winning-terminal frame per solved level (render ground-truth)
-  animation_index()             compact metadata for saved transient animation events
+  animation_index()             compact metadata + exact CPU summary for transient animations
   animation_grids(event_or_dir) targeted loader for saved animation grids
   verify(model)                 simulate model over observed transitions; simulation_accuracy + diagnostics
   verify_outcome(model)         falsify outcome() against level-complete and GAME_OVER evidence
@@ -27,13 +28,17 @@ from __future__ import annotations
 
 import glob
 import heapq
+import inspect
 import json
 import os
 from collections import deque
 
 import numpy as np
 
-OBSERVATION_VARIANT_LIMIT = 5
+# Kept as a compatibility constant for older analysis code and saved workspaces. The runtime
+# verifier deliberately evaluates only the canonical render(state); model-authored
+# observation_variants(state) functions are ignored.
+OBSERVATION_VARIANT_LIMIT = 0
 UNKNOWN = -1
 GAME_OVER_ACTION_SCAN_LIMIT = 4096
 GAME_OVER_ACTION_EXAMPLE_LIMIT = 8
@@ -250,7 +255,25 @@ def diff_text(prev, nxt) -> str:
 
 
 # ---- observed data (already parsed to numpy; never hand-parse hex) ----
+_READ_CACHE = {}
+
+
 def _read(path):
+    """Parse one grid text file. Parsed grids are memoised per (path, mtime, size) for the life
+    of the process — one verification run asks for the same frames many times — and every caller
+    gets its own copy, so results are identical to re-parsing."""
+    try:
+        st = os.stat(path)
+        key = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return _parse_grid_file(path)
+    hit = _READ_CACHE.get(key)
+    if hit is None:
+        hit = _READ_CACHE[key] = _parse_grid_file(path)
+    return hit.copy()
+
+
+def _parse_grid_file(path):
     rows = []
     for line in open(path).read().splitlines():
         s = line.strip()
@@ -292,14 +315,65 @@ def transitions(root="."):
     return out
 
 
-def attempts(root="."):
+def transition_index(root=".", *, level=None, last=None, details=False):
+    """Compact observed-transition metadata without embedding ``prev``/``next`` arrays.
+
+    Use this before printing ``transitions()``: it keeps action attribution and exact change
+    counts/bounding boxes small enough for an LLM tool result. Set ``details=True`` only when the
+    lossless grouped cell diff is needed. Exact grids remain available through ``transitions()``.
+    """
+
+    out = []
+    for item in transitions(root):
+        if level is not None and int(item["level"]) != int(level):
+            continue
+        prev = np.asarray(item["prev"], dtype=np.int16)
+        nxt = np.asarray(item["next"], dtype=np.int16)
+        if prev.shape != nxt.shape:
+            changed = None
+            bbox = None
+            shape = [list(prev.shape), list(nxt.shape)]
+        else:
+            cells = np.argwhere(prev != nxt)
+            changed = int(len(cells))
+            bbox = None
+            if changed:
+                r0, c0 = cells.min(axis=0)
+                r1, c1 = cells.max(axis=0)
+                bbox = [int(r0), int(c0), int(r1), int(c1)]
+            shape = list(prev.shape)
+        record = {
+            "level": int(item["level"]),
+            "turn": int(item["turn"]),
+            "action": item.get("action"),
+            "row": item.get("row"),
+            "col": item.get("col"),
+            "changed_cells": changed,
+            "changed_bbox": bbox,
+            "shape": shape,
+        }
+        if details and prev.shape == nxt.shape:
+            record["diff"] = diff_text(prev, nxt)
+        out.append(record)
+    if last is not None:
+        count = int(last)
+        if count < 0:
+            raise ValueError("transition_index(last=N) requires N >= 0")
+        out = out[-count:] if count else []
+    return out
+
+
+def attempts(root=".", *, details=False):
     """Prior reset attempts, oldest first.
 
-    Each record has ``level``, ``attempt``, ``reason``, ``n_frames``, and ``root``. The root is an
+    Each record has ``level``, ``attempt``, ``reason``, ``n_frames``, ``n_files``, and ``root``.
+    The archived file inventory can run to hundreds of names, so it is summarised as ``n_files``;
+    pass ``details=True`` to also get the full ``files`` list. The root is an
     immutable observation tree with the same layout as the live workspace, so reuse the normal
     accessors: ``wmlib.frames(root=a["root"])``, ``wmlib.transitions(root=a["root"])``, and
-    ``wmlib.animation_index(root=a["root"])``. Pass the same root to ``animation_grids`` when
-    loading an archived event.
+    ``wmlib.animation_index(root=a["root"])``. Events listed that way carry their root, so
+    ``animation_grids(event)`` loads them directly; pass ``root=a["root"]`` when loading an
+    archived event by directory string.
     Default frames()/transitions() intentionally remain current-attempt only so simulation and
     planning never stitch evidence across RESET boundaries.
     """
@@ -307,6 +381,11 @@ def attempts(root="."):
     for f in glob.glob(os.path.join(root, "attempts", "level_*_attempt_*", "attempt.json")):
         try:
             event = json.load(open(f))
+            files = event.pop("files", None)
+            if isinstance(files, list):
+                event["n_files"] = len(files)
+                if details:
+                    event["files"] = files
             event["root"] = os.path.dirname(f)
             out.append(event)
         except Exception:  # noqa: BLE001
@@ -363,72 +442,28 @@ def _act(t):
     return {"action": t["action"], "row": t["row"], "col": t["col"]}
 
 
-def _variant_items(raw, limit=OBSERVATION_VARIANT_LIMIT):
-    """Normalize observation_variants(state) to at most `limit` grid-like objects.
-
-    The intended contract is list[grid]. Be forgiving for a common mistake: returning a single HxW
-    grid instead of [grid]. Do not be forgiving enough to create an unbounded verifier escape hatch.
-    """
-    if raw is None:
-        return [], False
-    if isinstance(raw, np.ndarray):
-        if raw.ndim == 2:
-            return [raw], False
-        if raw.ndim == 3:
-            return [raw[i] for i in range(min(raw.shape[0], limit))], raw.shape[0] > limit
-        return [], False
-    if isinstance(raw, (list, tuple)):
-        arr = np.asarray(raw)
-        if arr.ndim == 2:
-            return [raw], False
-        if arr.ndim == 3:
-            return list(raw[:limit]), len(raw) > limit
-        return list(raw[:limit]), len(raw) > limit
-    out = []
-    truncated = False
-    try:
-        it = iter(raw)
-        for i, item in enumerate(it):
-            if i >= limit:
-                truncated = True
-                break
-            out.append(item)
-    except TypeError:
-        return [], False
-    return out, truncated
-
-
 def _render_candidates(model, state):
-    """Canonical render plus bounded optional observation variants.
+    """Return the single canonical Moore-machine output.
 
-    render(state) is the Moore-machine output and stays mandatory. observation_variants(state), when
-    present, is verifier-only: a bounded set of alternate observed grids accepted for display
-    quantization (HUD bars, rounded counters), not alternative dynamics or planner states.
+    Tycho supports uncertainty through cell-level UNKNOWN=-1 abstention only. Older workspaces may
+    still define observation_variants(state), but the runtime intentionally never calls it: a state
+    has one rendered prediction, which keeps verification, planning, and policy-Python use aligned.
+    The compatibility-shaped result avoids breaking consumers of historical verifier artifacts.
     """
-    variant_errors = []
     try:
         primary = np.asarray(model.render(state), dtype=np.int16)
     except Exception as e:  # noqa: BLE001
         return {"primary": None, "candidates": [], "variant_count": 0,
                 "variant_truncated": False, "variant_errors": [],
                 "render_error": f"{type(e).__name__}: {e}"}
-
-    candidates = [("render", primary)]
-    raw_fn = getattr(model, "observation_variants", None)
-    truncated = False
-    if callable(raw_fn):
-        try:
-            raw = raw_fn(state)
-            items, truncated = _variant_items(raw)
-            for i, item in enumerate(items):
-                try:
-                    candidates.append((f"observation_variants[{i}]", np.asarray(item, dtype=np.int16)))
-                except Exception as e:  # noqa: BLE001
-                    variant_errors.append(f"observation_variants[{i}] -> array raised {type(e).__name__}: {e}")
-        except Exception as e:  # noqa: BLE001
-            variant_errors.append(f"observation_variants() raised {type(e).__name__}: {e}")
-    return {"primary": primary, "candidates": candidates, "variant_count": max(0, len(candidates) - 1),
-            "variant_truncated": truncated, "variant_errors": variant_errors, "render_error": None}
+    return {
+        "primary": primary,
+        "candidates": [("render", primary)],
+        "variant_count": 0,
+        "variant_truncated": False,
+        "variant_errors": [],
+        "render_error": None,
+    }
 
 
 def _cell_stats(pred, obs):
@@ -502,7 +537,7 @@ def _known_mismatches(pred, obs):
 
 
 def _render_match(model, state, observed):
-    """Return strict and variant-accepted match diagnostics for one rendered state."""
+    """Return canonical-render and UNKNOWN-aware match diagnostics for one state."""
     obs = np.asarray(observed)
     info = _render_candidates(model, state)
     primary = info["primary"]
@@ -513,45 +548,16 @@ def _render_match(model, state, observed):
     best = primary
     best_label = "render" if primary is not None else None
     best_stats = primary_stats
-    best_cell_ok = primary_stats["known_cell_ok"] if primary_shape_ok else -1
-
     accepted_ok = bool(primary_shape_ok and primary_partial_ok)
     accepted_label = "render" if accepted_ok else None
     accepted_stats = primary_stats if accepted_ok else None
-    for label, cand in info["candidates"][1:]:
-        stats = _cell_stats(cand, obs)
-        if not stats["shape_ok"]:
-            info["variant_errors"].append(
-                f"{label} shape {cand.shape} != observed {obs.shape}; variants must be full-grid render alternatives"
-            )
-            continue
-        if primary_shape_ok and not np.array_equal(cand == UNKNOWN, primary == UNKNOWN):
-            introduced = int(np.count_nonzero((cand == UNKNOWN) & (primary != UNKNOWN)))
-            filled = int(np.count_nonzero((cand != UNKNOWN) & (primary == UNKNOWN)))
-            info["variant_errors"].append(
-                f"{label} changes the UNKNOWN mask from render() "
-                f"(introduced {introduced}, filled {filled}); observation_variants() may vary only "
-                "claimed display cells and must preserve render()'s UNKNOWN=-1 cells exactly"
-            )
-            continue
-        c_ok = stats["known_cell_ok"]
-        if c_ok > best_cell_ok:
-            best = cand
-            best_label = label
-            best_stats = stats
-            best_cell_ok = c_ok
-        if primary_shape_ok and stats["partial_ok"]:
-            accepted_ok = True
-            accepted_label = label
-            accepted_stats = stats
-            break
 
     info.update({
         "primary_shape_ok": primary_shape_ok,
         "strict_ok": strict_ok,
         "accepted_ok": accepted_ok,
         "accepted_label": accepted_label,
-        "accepted_by_variant": bool(accepted_ok and accepted_label != "render"),
+        "accepted_by_variant": False,
         "accepted_by_unknown": bool(accepted_ok and accepted_stats and accepted_stats["unknown_cell_n"] > 0
                                     and not (accepted_label == "render" and strict_ok)),
         "best": best,
@@ -573,13 +579,12 @@ def verify(model, root="."):
     coverage/known-cell diagnostics. Denominator is GRADED transitions: observed-grid changes plus
     false model-predicted changes on observed no-ops. Real no-ops where both observation and model
     stay visually unchanged are skipped. Returns:
-      simulation_accuracy : float|None   fraction reproduced exactly; None if n_changing=0
-                                         Uses bounded observation_variants() when supplied.
+      simulation_accuracy : float|None   fraction reproduced on all claimed cells; None if n_changing=0
       strict_simulation_accuracy : float|None  fraction where canonical render() matched exactly
       cell_accuracy       : float|None   diagnostic per-cell agreement over grading transitions
       known_cell_accuracy : float|None   per-cell agreement over non-UNKNOWN canonical render cells
       prediction_coverage : float|None   fraction of canonical render cells that were claimed
-      initial_render_ok   : bool|None    whether every level start is reproduced (variants/UNKNOWN accepted)
+      initial_render_ok   : bool|None    whether every level start is reproduced (UNKNOWN accepted)
       initial_render_strict_accuracy : float|None  exact canonical-render level-start match rate
       n_changing, n_total : int          graded / all observed transitions  (n_changing/n_total is
                                          the fraction of the run that's actually grading material)
@@ -634,15 +639,6 @@ def verify(model, root="."):
             if initial_match.get("render_error"):
                 init_error = f"render(init_state()) raised {initial_match['render_error']}"
                 initial_render_errors.append(f"level {lvl}: {init_error}")
-            for ve in initial_match.get("variant_errors") or []:
-                msg = f"level {lvl} initial render: {ve}"
-                if msg not in variant_errors and len(variant_errors) < 8:
-                    variant_errors.append(msg)
-            if initial_match.get("variant_truncated"):
-                msg = (f"level {lvl} initial render: observation_variants() returned more than "
-                       f"{OBSERVATION_VARIANT_LIMIT}; extras ignored")
-                if msg not in variant_errors and len(variant_errors) < 8:
-                    variant_errors.append(msg)
 
         initial_n += 1
         init_stats = (initial_match or {}).get("primary_stats") or {}
@@ -694,15 +690,6 @@ def verify(model, root="."):
                     state = model.transition(state, _act(t))
                     match = _render_match(model, state, nxt)
                     pred = match["primary"]
-                    for ve in match.get("variant_errors") or []:
-                        msg = f"level {lvl} turn {t['turn']}: {ve}"
-                        if msg not in variant_errors and len(variant_errors) < 8:
-                            variant_errors.append(msg)
-                    if match.get("variant_truncated"):
-                        msg = (f"level {lvl} turn {t['turn']}: observation_variants() returned more than "
-                               f"{OBSERVATION_VARIANT_LIMIT}; extras ignored")
-                        if msg not in variant_errors and len(variant_errors) < 8:
-                            variant_errors.append(msg)
                     if match.get("render_error"):
                         raise RuntimeError(match["render_error"])
                 except Exception as e:  # noqa: BLE001
@@ -896,6 +883,10 @@ def death_events(root="."):
     Each event is a non-RESET action whose result was GAME_OVER. The following RESET starts a fresh
     level attempt, so these are not ordinary dynamics transitions; they are negative constraints the
     model/planner should account for.
+
+    ``attempt_turn`` is the frame index, within the failed attempt, that the fatal action was
+    committed from. ``turn`` (also stored as ``level_action_count``) is the cumulative number of
+    actions spent on the level, earlier attempts and RESETs included; it is not a frame index.
     """
     out = []
     for f in glob.glob(os.path.join(root, "level_*", "death_*.json")):
@@ -909,16 +900,36 @@ def death_events(root="."):
     return sorted(out, key=lambda e: (int(e.get("level", -1)), int(e.get("turn", -1))))
 
 
+def _death_turn(ev):
+    """Turn label for a death: the frame of ITS attempt the fatal action was committed from
+    (``attempt_turn``). ``turn`` / ``level_action_count`` is the cumulative per-level action count
+    across attempts and resets, which matches no frame index; it is only the fallback for records
+    written before ``attempt_turn`` existed."""
+    turn = ev.get("attempt_turn")
+    if turn is None:
+        turn = ev.get("turn", -1)
+    return int(turn)
+
+
 def animation_index(root=".", *, level=None, turn=None, last=None, details=False):
-    """Compact metadata for transient animation evidence.
+    """Compact metadata and exact CPU summaries for transient animation evidence.
 
     Animation frames are not playable decision states and do not enter frames() or
     transitions(). Use this index first to find events; call animation_grids(...) only
     for one event when you need numeric frame arrays.
 
+    When the run records harness verdicts, each event also carries ``category``/``surface``/
+    ``reasons`` and a ``numeric_summary`` (whether the sequence returned to its starting grid,
+    changed-cell counts by frame, the transient union bounding box, and dominant value changes at
+    the peak frame), computed on CPU when the event was recorded. Otherwise those keys are absent
+    and the index lists only what happened: action, frame count, directory, and any summary.
+
     Filter with level=, turn=, or last=N before loading an event. The compact default omits path
-    lists and classifier feature vectors; details=True includes them. Returns metadata only,
-    sorted by (level, turn, directory). No grids are loaded.
+    lists and classifier feature vectors; details=True includes them. Results are sorted by
+    (level, turn, directory). No grids are loaded.
+
+    Each event carries the ``root`` it was indexed from, so an event listed from an archived
+    attempt (``animation_index(root=a["root"])``) can be passed straight to animation_grids().
     """
     out = []
     pattern = os.path.join(root, "level_*", "animation_*", "meta.json")
@@ -936,18 +947,25 @@ def animation_index(root=".", *, level=None, turn=None, last=None, details=False
                 "col": ev.get("col"),
                 "terminal": ev.get("terminal", "nonterminal"),
                 "directory": ev.get("directory"),
+                "root": root,
                 "original_frame_count": ev.get("original_frame_count"),
                 "selected_frame_indices": ev.get("selected_frame_indices", []),
-                "category": decision.get("category"),
-                "surface": decision.get("surface"),
-                "reasons": decision.get("reasons", []),
                 "summary": ev.get("summary", ""),
                 "summary_reused": bool(ev.get("summary_reused", False)),
                 "summary_skipped": ev.get("summary_skipped", ""),
             }
-            if details:
+            if "decision" in ev:
                 item.update({
-                    "features": decision.get("features", {}),
+                    "category": decision.get("category"),
+                    "surface": decision.get("surface"),
+                    "reasons": decision.get("reasons", []),
+                })
+            if "numeric_summary" in ev:
+                item["numeric_summary"] = ev.get("numeric_summary", {})
+            if details:
+                if "decision" in ev:
+                    item["features"] = decision.get("features", {})
+                item.update({
                     "frame_paths": [entry.get("txt") for entry in all_files if entry.get("txt")],
                     "keyframe_paths": [entry.get("txt") for entry in selected_files if entry.get("txt")],
                     "png_paths": [entry.get("png") for entry in all_files if entry.get("png")],
@@ -982,18 +1000,36 @@ def _animation_meta(root, event_or_dir):
         raise ValueError("animation_grids needs an event dict from animation_index() or an event directory")
     meta_path = os.path.join(root, directory, "meta.json")
     if not os.path.exists(meta_path):
-        raise FileNotFoundError(f"animation event not found or pruned: {directory}")
+        raise FileNotFoundError(
+            f"animation event not found or pruned: {directory} (searched under root={root!r}; "
+            "an event from an archived attempt needs root=<attempt root>)"
+        )
     return json.load(open(meta_path))
 
 
-def animation_grids(event_or_dir, *, root=".", keyframes=False, indices=None):
+def _animation_root(event_or_dir, root):
+    """Explicit root, else the root an animation_index() event was listed from, else the live tree."""
+    if root is not None:
+        return root
+    if isinstance(event_or_dir, dict) and event_or_dir.get("root"):
+        return event_or_dir["root"]
+    return "."
+
+
+def animation_grids(event_or_dir, *, root=None, keyframes=False, indices=None):
     """Load numeric grids for one saved animation event.
 
     event_or_dir may be an event dict returned by animation_index() or a directory string
     like "level_5/animation_066_ACTION5". By default this returns every retained frame
     for that one event. Use keyframes=True for only summary-selected keyframes, or
     indices=[...] to load specific original frame indices.
+
+    Frames are read from ``root`` when given, otherwise from the root recorded on an event dict
+    (so events from ``animation_index(root=attempt["root"])`` load without repeating the root),
+    otherwise from the live workspace. A bare directory string from an archived attempt still
+    needs ``root=attempt["root"]``.
     """
+    root = _animation_root(event_or_dir, root)
     ev = _animation_meta(root, event_or_dir)
     if keyframes and indices is not None:
         raise ValueError("pass either keyframes=True or indices=[...], not both")
@@ -1015,7 +1051,10 @@ def animation_grids(event_or_dir, *, root=".", keyframes=False, indices=None):
             continue
         path = os.path.join(root, rel)
         if not os.path.exists(path):
-            raise FileNotFoundError(f"animation frame not found or pruned: {rel}")
+            raise FileNotFoundError(
+                f"animation frame not found or pruned: {rel} (searched under root={root!r}; "
+                "an event from an archived attempt needs root=<attempt root>)"
+            )
         grids.append(_read(path))
     return grids
 
@@ -1038,8 +1077,11 @@ def solved_actions(root="."):
 def terminal_events(root="."):
     """{level: {pre_turn, action:{action,row,col}, terminal_grid (np int16), outcome}} — the OBSERVED
     winning terminal per solved level, recorded by the harness (level_<L>/terminal.json) as a SEPARATE
-    channel (NOT a turn_*.txt decision frame). terminal_grid is the first frame the winning action
-    produced — the goal-reached state of that level, before the engine advanced. This is the render
+    channel (NOT a turn_*.txt decision frame). terminal_grid is the goal-reached state of that level:
+    the LAST frame the winning action rendered for the OLD level, before the engine advanced. (The
+    engine appends renders in strict order, so on a level advance that is frame[-2] — the frame[-1]
+    slot holds the next level's first frame — and on the final-level WIN it is frame[-1]. It is NOT
+    frame[0], which is merely the first decorative animation frame.) This is the render
     ground-truth verify_outcome bridges to: the modeled post-win state must have
     outcome(state) == "level_complete" AND render to this grid. The agent never acts from it,
     so it is excluded from frames()/transitions()."""
@@ -1130,6 +1172,22 @@ def verify_outcome(model, root="."):
         if len(lb["misfires"]) < 12:
             lb["misfires"].append(item)
 
+    def _add_render_mismatch(lvl, turn, pred, obs):
+        """Record what differed at a failed terminal-render check. Reporting only."""
+        item = {"level": int(lvl), "turn": int(turn)}
+        if pred is None:
+            item["note"] = "the modeled terminal state could not be rendered"
+        elif pred.shape != obs.shape:
+            item["note"] = f"render shape {pred.shape} != observed {obs.shape}"
+        else:
+            cells = _known_mismatches(pred, obs)
+            item["n_cells"] = int(len(cells))
+            item["cells"] = [[int(r), int(c), int(pred[r, c]), int(obs[r, c])] for r, c in cells[:5]]
+            if not len(cells):
+                item["note"] = "render() claimed no cell of the terminal frame"
+        if len(render_mismatches) < 12:
+            render_mismatches.append(item)
+
     def _finish_bucket(b):
         level_complete_ok = ((b["level_n"] == 0 or b["level_hits"] == b["level_n"])
                              and b["false_level"] == 0)
@@ -1190,6 +1248,7 @@ def verify_outcome(model, root="."):
     variant_errors = []
     outcome_errors = []
     misfires = []
+    render_mismatches = []
     for lvl in levels:
         lb = _level_bucket(lvl)
         turns = sorted(by_level[lvl])
@@ -1250,15 +1309,6 @@ def verify_outcome(model, root="."):
                     try:
                         match = _render_match(model, s_term, obs)
                         pred = match["primary"]
-                        for ve in match.get("variant_errors") or []:
-                            msg = f"level {lvl} terminal: {ve}"
-                            if msg not in variant_errors and len(variant_errors) < 8:
-                                variant_errors.append(msg)
-                        if match.get("variant_truncated"):
-                            msg = (f"level {lvl} terminal: observation_variants() returned more than "
-                                   f"{OBSERVATION_VARIANT_LIMIT}; extras ignored")
-                            if msg not in variant_errors and len(variant_errors) < 8:
-                                variant_errors.append(msg)
                     except Exception:  # noqa: BLE001
                         pred = None
                 if pred is not None and pred.shape == obs.shape:
@@ -1294,15 +1344,17 @@ def verify_outcome(model, root="."):
                             lb["render_unknown_accepts"] += 1
                     else:
                         _add_misfire("terminal-render", lvl, ev.get("pre_turn", turns[-1]))
+                        _add_render_mismatch(lvl, ev.get("pre_turn", turns[-1]), pred, obs)
                 else:
                     _add_misfire("terminal-render", lvl, ev.get("pre_turn", turns[-1]))
+                    _add_render_mismatch(lvl, ev.get("pre_turn", turns[-1]), pred, obs)
 
     for ev in death_events(root):
         game_over_n += 1
         lvl = int(ev.get("level", -1))
         lb = _level_bucket(lvl)
         lb["game_over_n"] += 1
-        turn = int(ev.get("turn", -1))
+        turn = _death_turn(ev)
         prev = ev.get("prev")
         attempt_start = ev.get("attempt_start")
         attempt_actions = ev.get("attempt_actions") or []
@@ -1369,6 +1421,7 @@ def verify_outcome(model, root="."):
             "game_over_observable": game_over_n > 0,
             "outcome_observable": level_n > 0 or game_over_n > 0,
             "misfires": misfires,
+            "terminal_render_mismatches": render_mismatches,
             "per_level": per_level}
 
 

@@ -2,14 +2,14 @@
 scoped to a GameWorkspace, plus the world-action and zoom tools. No experiment/explore/
 plan scaffolding — the agent decides its own flow.
 
-MODEL-SPECIFIC TOOL NAMES (#13): models are post-trained on particular tool names.
-Opus knows Claude-Code names (Read/Write/Edit/Bash); Gemma knows Gemini-CLI names
+MODEL-SPECIFIC TOOL NAMES: models are post-trained on particular tool names, for example
+Claude-Code names (Read/Write/Edit/Bash) or Gemini-CLI names
 (read_file/write_file/run_shell_command). We expose the native names per model but map
 them to ONE internal executor — names are just labels, behavior is identical. Pick the
 naming with tool_specs(flavor=...).
 
-`take_action` is handled by the agent (parses the move + ends the turn); the rest run
-in ToolExecutor. Grids everywhere are SPACE-SEPARATED single chars (one token/cell, #16).
+`commit_actions` is handled by the agent (validates a guarded action sequence); the rest run
+in ToolExecutor. Grids everywhere are SPACE-SEPARATED single chars (one token/cell).
 """
 from __future__ import annotations
 
@@ -17,9 +17,13 @@ from __future__ import annotations
 # tycho/workspace/templates/ alongside the other seeded code (see wm_templates._load_template).
 
 import ast
+import copy
+import os
 import re
+import time
 from pathlib import Path
 
+from tycho.config.settings import animation_numeric_text_enabled
 from tycho.workspace.sandbox import PythonSandbox
 
 
@@ -47,6 +51,24 @@ def _clip_ends(s: str, cap: int) -> str:
 # render in run_python directly. Self-contained; prints the import/run error if the model doesn't load.
 _WM_FEEDBACK_PROBE = (Path(__file__).resolve().parent / "templates" / "wm_feedback_probe.py.tmpl").read_text()
 
+# Outer wall-clock limit of the post-edit feedback probe. It has to hold verification plus a full
+# automatic planner search (TYCHO_AUTO_PLAN_TIMEOUT_S) with margin; the probe additionally caps the
+# planner at whatever is left of this budget, so the verification report is returned either way.
+WM_FEEDBACK_TIMEOUT_S = 60
+
+
+def auto_plan_settings() -> dict[str, str]:
+    """Limits of the planner search that runs automatically after a world_model.py edit.
+
+    Read on the harness side and passed into the probe, because the sandbox does not inherit the
+    harness environment."""
+    return {
+        "TYCHO_AUTO_PLAN_METHOD": os.environ.get("TYCHO_AUTO_PLAN_METHOD", "astar"),
+        "TYCHO_AUTO_PLAN_MAX_NODES": os.environ.get("TYCHO_AUTO_PLAN_MAX_NODES", "50000"),
+        "TYCHO_AUTO_PLAN_TIMEOUT_S": os.environ.get("TYCHO_AUTO_PLAN_TIMEOUT_S", "30"),
+    }
+
+
 # Conventional ARC-AGI-3 action semantics (docs.arcprize.org/actions). A HINT — some
 # games rebind actions, so the agent must verify by observing effects.
 ACTION_HINT = (
@@ -56,8 +78,7 @@ ACTION_HINT = (
     "directions (ACTION1=up, ACTION2=down, ACTION3=left, ACTION4=right), ACTION5 often behaves "
     "like interact/select, ACTION6=click a cell at (row,col) in 0-63, and ACTION7 is commonly "
     "intended as undo but may still be game-specific. "
-    "The current turn header lists the valid take_action choices: RESET plus the frame-declared "
-    "game actions."
+    "The current turn header lists the valid controls: RESET plus the frame-declared game actions."
 )
 
 # Internal canonical tool names -> per-flavor display names. The executor keys off the
@@ -66,26 +87,28 @@ _FLAVOR_NAMES = {
     # Model-native names for the file ops (models are post-trained on these). run_python
     # is named run_python EVERYWHERE — it runs Python, not a shell; the trained shell names
     # (Bash/run_shell_command) would wrongly suggest arbitrary shell + setup.
-    "claude": {  # Opus / Claude Code
+    "claude": {  # Claude Code names
         "read_file": "Read", "write_file": "Write", "edit_file": "Edit", "ls": "Glob",
         "run_python": "run_python", "set_verbosity": "set_verbosity",
         "edit_function": "edit_function",
-        "invoke_builder": "invoke_builder", "take_action": "take_action"},
-    "gemini": {  # Gemma 4 / Gemini CLI
+        "invoke_builder": "invoke_builder", "commit_actions": "commit_actions"},
+    "gemini": {  # Gemini CLI names
         "read_file": "read_file", "write_file": "write_file", "edit_file": "replace",
         "ls": "list_directory",
         "run_python": "run_python", "set_verbosity": "set_verbosity",
         "edit_function": "edit_function",
-        "invoke_builder": "invoke_builder", "take_action": "take_action"},
+        "invoke_builder": "invoke_builder", "commit_actions": "commit_actions"},
     "generic": {  # default / JSON-fallback
         "read_file": "read_file", "write_file": "write_file", "edit_file": "edit_file", "ls": "ls",
         "run_python": "run_python", "set_verbosity": "set_verbosity",
         "edit_function": "edit_function",
-        "invoke_builder": "invoke_builder", "take_action": "take_action"},
+        "invoke_builder": "invoke_builder", "commit_actions": "commit_actions"},
 }
 
 _CANON = {  # reverse map: any display name -> canonical, for the executor
     name: canon for flavor in _FLAVOR_NAMES.values() for canon, name in flavor.items()}
+# Read old traces/test fixtures during the migration, but never expose the singular tool to models.
+_CANON["take_action"] = "commit_actions"
 
 
 def canonical(name: str) -> str:
@@ -117,18 +140,23 @@ _DESCRIPTIONS = {
                   "shows that exact sub-region, `print(grid)` shows the whole board, and you "
                   "can run any numpy analysis (np.argwhere(grid==5), np.unique(grid), masks, …). "
                   "Use 2-D indexing grid[r0:r1, c0:c1] (NOT grid[r0:r1][c0:c1]). Also preloaded: "
-                  "`wmlib`; `wmlib.frames()` returns current-attempt dict {(level, turn): grid}, and "
-                  "`wmlib.transitions()` returns observed {level, turn, prev, next, action, row, col} "
-                  "records. After RESET, `wmlib.attempts()` lists prior attempt metadata; pass an "
+                  "`wmlib`; `wmlib.frames()` returns current-attempt dict {(level, turn): grid}; "
+                  "`wmlib.transition_index(last=N)` returns compact action/change metadata; and "
+                  "`wmlib.transitions()` returns exact {level, turn, prev, next, action, row, col} "
+                  "records with full grids. Inspect the compact index before printing exact records. "
+                  "After RESET, `wmlib.attempts()` lists prior attempt metadata; pass an "
                   "attempt's `root` to frames()/transitions()/animation_index() to inspect it; pass "
                   "the same root to animation_grids() when loading an archived event. `wmlib.death_events()` "
                   "returns a list of API GAME_OVER event dicts; `wmlib.terminal_events()` returns a "
                   "dict {level: solved-terminal event}. `wmlib.animation_index(level=..., turn=..., last=N)` "
-                  "lists compact metadata for matching saved transient animation events, "
+                  "lists compact metadata plus an exact CPU `numeric_summary` (per-frame deltas, "
+                  "transient bbox, return-to-start, and peak value changes), "
                   "and `wmlib.animation_grids(event_or_dir, keyframes=True/False, indices=[...])` loads "
                   "only the animation frames you need. `wmlib.segment(grid)` / `wmlib.segment_summary(grid)` give compact "
-                  "connected-component metadata, including exact row-run shape inside each bbox; use "
-                  "include_cells=True only when you need exact reconstruction. Saved turn_*.txt files include row/column labels "
+                  "connected-component metadata, including exact row-run shape inside each bbox; "
+                  "`wmlib.diff_text(prev, next)` gives a compact lossless cell diff without writing "
+                  "custom NumPy grouping code (it takes no other arguments). "
+                  "Pass include_cells=True to `wmlib.segment` only when you need exact cells. Saved turn_*.txt files include row/column labels "
                   "and are not np.loadtxt-compatible; use `wmlib.frames()` for prior grids. "
                   "Each run_python call is a fresh process; in-memory variables/functions do not persist, "
                   "but workspace files do. You may create reusable Python helper modules with write_file "
@@ -155,10 +183,20 @@ _DESCRIPTIONS = {
                       "ADVISORY — you decide the action; discount low confidence; if it says no "
                       "model yet, keep exploring. Optional arg `reason`: why you're invoking (what "
                       "you want modeled).",
-    "take_action": "Commit ONE environment control; this ENDS the turn and the resulting frame "
-                   "arrives next. Args: action (e.g. \"ACTION1\" or \"RESET\"); for ACTION6 (click) also "
-                   "pass integer row and col (0-63), matching the grid's y/x labels. "
-                   "Example: {\"action\":\"ACTION6\",\"row\":40,\"col\":12}.",
+    "commit_actions": "Commit one or more environment controls. The harness executes them in order "
+                      "without another model call until the sequence ends or its guard stops it. "
+                      "Each item has action and, for ACTION6, integer row and col (0-63). Choose "
+                      "exactly one guard: world_model compares each observed result "
+                      "with the current executable Moore-machine prediction; sparse requires a "
+                      "non-empty expect=[{row,col,value},...] on every action item and compares "
+                      "those post-action pixels (expect belongs on the action, not the guard); "
+                      "none executes open-loop. The optional "
+                      "stop_on_eventful_transient flag also stops when numeric animation evidence is "
+                      "classified as eventful. Every executed item is a scored environment action. "
+                      "RESET must be committed alone. Other tool calls in the same reply run "
+                      "BEFORE the committed actions, so a call that reads the resulting state "
+                      "belongs in a later reply. Example: {\"actions\":[{\"action\":\"ACTION4\"},"
+                      "{\"action\":\"ACTION4\"}],\"guard\":{\"type\":\"world_model\"}}.",
 }
 
 _RUN_PYTHON_NO_WM_DESCRIPTION = (
@@ -170,17 +208,19 @@ _RUN_PYTHON_NO_WM_DESCRIPTION = (
     "analysis (np.argwhere(grid==5), np.unique(grid), masks, …). Use 2-D indexing "
     "grid[r0:r1, c0:c1] (NOT grid[r0:r1][c0:c1]). cwd is the workspace root. `wmlib` "
     "is available for observed-frame inspection: `wmlib.frames()` returns the current-attempt "
-    "dict {(level, turn): grid}, "
-    "and `wmlib.transitions()` returns observed {level, turn, prev, next, action, row, col} records. "
+    "dict {(level, turn): grid}; `wmlib.transition_index(last=N)` returns compact action/change "
+    "metadata; and `wmlib.transitions()` returns exact {level, turn, prev, next, action, row, col} "
+    "records with full grids. Inspect the compact index before printing exact records. "
     "After RESET, `wmlib.attempts()` lists prior attempt metadata; pass an attempt's `root` to "
     "frames()/transitions()/animation_index() to inspect it, and to animation_grids() when loading "
     "an archived event. `wmlib.death_events()` returns a list of API GAME_OVER "
     "event dicts. `wmlib.terminal_events()` returns a dict {level: solved-terminal event}. "
-    "`wmlib.animation_index(level=..., turn=..., last=N)` lists compact metadata for matching "
-    "saved transient animation events. "
+    "`wmlib.animation_index(level=..., turn=..., last=N)` lists compact metadata plus an exact "
+    "CPU `numeric_summary` (per-frame deltas, transient bbox, return-to-start, and peak value changes). "
     "`wmlib.animation_grids(event_or_dir, keyframes=True/False, indices=[...])` loads only the animation frames you need. "
     "`wmlib.segment(grid)` / `wmlib.segment_summary(grid)` give compact connected-component metadata, "
-    "including exact row-run shape inside each bbox; use include_cells=True only when you need exact reconstruction. "
+    "including exact row-run shape inside each bbox; `wmlib.diff_text(prev, next)` gives a compact "
+    "lossless cell diff without custom NumPy grouping code (it takes no other arguments); pass include_cells=True to `wmlib.segment` only when you need exact cells. "
     "Saved turn_*.txt files include row/column labels and are not np.loadtxt-compatible; "
     "use `wmlib.frames()` for prior grids. Each run_python call is a fresh process; in-memory "
     "variables/functions do not persist, but workspace files do. You may create reusable Python "
@@ -203,16 +243,57 @@ _SCHEMAS = {
                       "grid": {"type": "string", "enum": ["on", "off"]},
                       "diff": {"type": "string", "enum": ["on", "summary", "off"]}}},
     "invoke_builder": {"type": "object", "properties": {"reason": {"type": "string"}}},
-    "take_action": {"type": "object", "properties": {"action": {"type": "string"},
-                    "row": {"type": "integer"}, "col": {"type": "integer"}}, "required": ["action"]},
+    "commit_actions": {
+        "type": "object",
+        "properties": {
+            "actions": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string"},
+                        "row": {"type": "integer", "minimum": 0, "maximum": 63},
+                        "col": {"type": "integer", "minimum": 0, "maximum": 63},
+                        "expect": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "row": {"type": "integer", "minimum": 0, "maximum": 63},
+                                    "col": {"type": "integer", "minimum": 0, "maximum": 63},
+                                    "value": {"type": "integer", "minimum": 0, "maximum": 15},
+                                },
+                                "required": ["row", "col", "value"],
+                            },
+                        },
+                    },
+                    "required": ["action"],
+                },
+            },
+            "guard": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["world_model", "sparse", "none"],
+                    },
+                    "stop_on_eventful_transient": {"type": "boolean"},
+                },
+                "required": ["type"],
+            },
+        },
+        "required": ["actions", "guard"],
+    },
 }
 
-_ORDER = ["ls", "read_file", "write_file", "edit_file", "run_python", "set_verbosity", "take_action"]
+_ORDER = ["ls", "read_file", "write_file", "edit_file", "run_python", "set_verbosity", "commit_actions"]
 
 
 def tool_specs(flavor: str = "generic", include_builder: bool = False,
                include_edit_func: bool = False, world_model_enabled: bool = True,
-               include_take_action: bool = True,
+               include_actions: bool = True,
                include_set_verbosity: bool = True) -> list[dict]:
     """Build a model-flavored tool surface.
 
@@ -221,20 +302,54 @@ def tool_specs(flavor: str = "generic", include_builder: bool = False,
     frame-display setting. Builders use the editor but omit verbosity and environment actions.
     """
     names = _FLAVOR_NAMES.get(flavor, _FLAVOR_NAMES["generic"])
-    order = [c for c in _ORDER if include_take_action or c != "take_action"]
-    if not include_set_verbosity:
+    order = [c for c in _ORDER if include_actions or c != "commit_actions"]
+    if not include_set_verbosity and "set_verbosity" in order:
         order.remove("set_verbosity")
     if include_edit_func:
         order.insert(order.index("edit_file") + 1, "edit_function")
     if include_builder:
-        if not include_take_action:
-            raise ValueError("include_builder requires include_take_action so the actor can still act")
-        order.insert(order.index("take_action"), "invoke_builder")
+        if not include_actions:
+            raise ValueError("include_builder requires include_actions so the actor can still act")
+        order.insert(order.index("commit_actions"), "invoke_builder")
     out = []
     for c in order:
-        desc = _RUN_PYTHON_NO_WM_DESCRIPTION if (c == "run_python" and not world_model_enabled) else _DESCRIPTIONS[c]
-        out.append({"name": names[c], "description": desc, "schema": _SCHEMAS[c]})
+        if c == "run_python" and not world_model_enabled:
+            desc = _RUN_PYTHON_NO_WM_DESCRIPTION
+        else:
+            desc = _DESCRIPTIONS[c]
+        if c == "commit_actions" and not world_model_enabled:
+            desc = desc.replace(
+                "world_model compares each observed result with the current executable "
+                "Moore-machine prediction; ",
+                "",
+            )
+        schema = copy.deepcopy(_SCHEMAS[c])
+        if c == "commit_actions":
+            guard_types = schema["properties"]["guard"]["properties"]["type"]["enum"]
+            if not world_model_enabled:
+                guard_types.remove("world_model")
+                desc = desc.replace(
+                    "world_model compares each observed result with the current executable "
+                    "Moore-machine prediction; ",
+                    "",
+                )
+        if not animation_numeric_text_enabled():
+            desc = _without_animation_numeric_text(desc)
+        out.append({"name": names[c], "description": desc, "schema": schema})
     return out
+
+
+# What `wmlib.animation_index` is said to return when harness animation verdicts are withheld.
+_ANIMATION_INDEX_NUMERIC = (
+    "compact metadata plus an exact CPU `numeric_summary` (per-frame deltas, transient bbox, "
+    "return-to-start, and peak value changes)"
+)
+_ANIMATION_INDEX_PLAIN = "the saved animation events (action, frame count, directory)"
+
+
+def _without_animation_numeric_text(description: str) -> str:
+    """Tool description for a run that does not record harness animation verdicts."""
+    return description.replace(_ANIMATION_INDEX_NUMERIC, _ANIMATION_INDEX_PLAIN)
 
 
 # back-compat default (generic names, used where no flavor is chosen)
@@ -243,7 +358,7 @@ TOOL_SPECS = tool_specs("generic")
 
 class ToolExecutor:
     """Executes non-action tools against a workspace. Keys off CANONICAL tool names, so
-    it works regardless of the per-model display flavor. take_action is intercepted by
+    it works regardless of the per-model display flavor. commit_actions is intercepted by
     the agent. Grid inspection is via run_python (`grid`/`np` are pre-loaded) — no bespoke
     zoom tool needed."""
 
@@ -258,13 +373,17 @@ class ToolExecutor:
         self._python_sandbox = python_sandbox
         self.cur_grid = None  # kept for back-compat (agent sets it); no longer used by a tool
         self.available = []   # the agent sets this each turn (for world-model auto-feedback)
+        self.last_duration_ms = 0
 
     def execute(self, name: str, args: dict) -> str:
         """Execute one tool and keep host filesystem locations out of model-visible output."""
+        started = time.perf_counter()
         try:
             output = self._execute(name, args)
         except Exception as e:
             output = f"(tool {name} error: {type(e).__name__}: {e})"
+        finally:
+            self.last_duration_ms = round((time.perf_counter() - started) * 1000)
         return self._portable_output(output)
 
     def _execute(self, name: str, args: dict) -> str:
@@ -293,7 +412,9 @@ class ToolExecutor:
             if type(timeout) is not int:
                 return "(run_python: timeout_s must be an integer from 1 to 300)"
             timeout = max(1, min(300, timeout))
-            return self._run_python(args.get("code", ""), timeout=timeout)
+            before_model = self._wm_fingerprint()
+            out = self._run_python(args.get("code", ""), timeout=timeout)
+            return out + self._seed_model_plan_note(out) + self._wm_feedback_after_run(before_model)
         return f"(unknown tool '{name}')"
 
     def _portable_output(self, value: str) -> str:
@@ -308,6 +429,16 @@ class ToolExecutor:
             text = home_path.sub("<host-path>", text)
         return text
 
+    def _seed_model_plan_note(self, output: str) -> str:
+        """Say so when plan.py found no plan because world_model.py is still the seed template."""
+        if "PLANNER_COMMAND: python plan.py" not in output or "PLANNER_STATUS: no_plan" not in output:
+            return ""
+        is_seed = getattr(self.ws, "world_model_is_seed", None)
+        if not callable(is_seed) or not is_seed():
+            return ""
+        from tycho.workspace.workspace import SEED_MODEL_NOTE
+        return ("" if output.endswith("\n") else "\n") + SEED_MODEL_NOTE
+
     # Files whose edit triggers automatic world-model feedback. Only the editable model.
     _WM_FILES = ("world_model.py", "worldmodel.py")
 
@@ -320,6 +451,31 @@ class ToolExecutor:
             return True, ast.dump(ast.parse(source), include_attributes=False)
         except (OSError, SyntaxError):
             return False, None
+
+    def _wm_fingerprint(self) -> tuple[str, str] | None:
+        """Fingerprint world_model.py around a run_python call: its syntax tree when it parses
+        (so comment/formatting changes do not count), else its raw text. None when automatic
+        feedback is off. A local file read; no sandbox process."""
+        if not self.wm_feedback_enabled:
+            return None
+        try:
+            source = (self.ws.dir / self._WM_FILES[0]).read_text(errors="replace")
+        except (OSError, AttributeError):
+            return ("missing", "")
+        try:
+            return ("ast", ast.dump(ast.parse(source), include_attributes=False))
+        except (SyntaxError, ValueError):
+            return ("raw", source)
+
+    def _wm_feedback_after_run(self, before: tuple[str, str] | None) -> str:
+        """The edit tools' automatic feedback, for a run_python call that rewrote world_model.py.
+        The probe runs only when the file changed."""
+        if before is None:
+            return ""
+        after = self._wm_fingerprint()
+        if after is None or after == before or after[0] == "missing":
+            return ""
+        return self._wm_feedback(self._WM_FILES[0])
 
     def _wm_feedback(self, path: str, before_ast: tuple[bool, str | None] | None = None) -> str:
         """After the agent edits world_model.py, AUTOMATICALLY verify it against all observed
@@ -336,7 +492,11 @@ class ToolExecutor:
         if before_ast and before_ast[0] and after_ast[0] and before_ast[1] == after_ast[1]:
             return ("\n\n[auto world-model feedback]\n"
                     "skipped: Python syntax tree is unchanged (comments/formatting only)")
-        out = self._run_python(_WM_FEEDBACK_PROBE, timeout=20)
+        settings = auto_plan_settings()
+        # The probe caps its planner search at what is left of the outer limit.
+        settings["TYCHO_PROBE_BUDGET_S"] = f"{WM_FEEDBACK_TIMEOUT_S:g}"
+        prelude = f"import os as _os\n_os.environ.update({settings!r})\n"
+        out = self._run_python(prelude + _WM_FEEDBACK_PROBE, timeout=WM_FEEDBACK_TIMEOUT_S)
         return "\n\n[auto world-model feedback]\n" + out.strip()
 
     # Auto-prepended to every run_python call so the agent can inspect the board with no
@@ -346,11 +506,10 @@ class ToolExecutor:
     # printing NEVER truncates (threshold=inf) and keeps a 64-wide row on one line
     # (linewidth=300). `grid` is None only before the first frame. The agent never imports
     # numpy/wmlib or sets print options itself.
-    # Also preload `frames` (dict {(level,turn): grid}) and `transitions` (list of observed
-    # {level,turn,prev,next,action,row,col}) ALREADY EVALUATED — so prior frames/states are one
-    # variable away, not a function the agent has to remember to call. The world-model builder in
-    # particular works programmatically over these. Computed in a try/except so a pre-first-frame
-    # call (or a transient read) can't break run_python.
+    # Also preload `frames` (dict {(level,turn): grid}), exact `transitions`, and compact
+    # `transition_summaries` ALREADY EVALUATED — so prior state is one variable away without
+    # encouraging a full-grid repr flood. The world-model builder still uses exact transitions.
+    # Computed in a try/except so a pre-first-frame call (or transient read) can't break run_python.
     _PREAMBLE = (
         "import numpy as _np, wmlib as _wmlib\n"
         "np = _np; wmlib = _wmlib\n"
@@ -358,8 +517,9 @@ class ToolExecutor:
         "grid = _wmlib.current_grid()\n"
         "try:\n"
         "    frames = _wmlib.frames(); transitions = _wmlib.transitions()\n"
+        "    transition_summaries = _wmlib.transition_index()\n"
         "except Exception:\n"
-        "    frames = {}; transitions = []\n"
+        "    frames = {}; transitions = []; transition_summaries = []\n"
     )
 
     @staticmethod
@@ -386,6 +546,20 @@ class ToolExecutor:
                     f"runpy.run_path({script!r}, run_name='__main__')\n")
         return code
 
+    def _run_python_result(self, code: str, timeout: int = 15):
+        """Run harness-authored code like run_python but return the raw sandbox result.
+
+        Callers that parse a machine-readable verdict need the unclipped stdout and the timeout
+        flag, not the text shaped for an LLM tool result. Sandbox failures propagate as
+        SandboxError."""
+        if self._python_sandbox is None:
+            self._python_sandbox = PythonSandbox()
+        return self._python_sandbox.run_source(
+            self.ws.dir,
+            self._PREAMBLE + code,
+            timeout=timeout,
+        )
+
     def _run_python(self, code: str, timeout: int = 15) -> str:
         if not code.strip():
             return "(no code)"
@@ -399,7 +573,8 @@ class ToolExecutor:
         )
         if result.timed_out:
             parts = [
-                f"(run_python did not finish within {timeout}s; no conclusion about model correctness)"
+                f"(run_python did not finish within {timeout:g}s; "
+                "no conclusion about model correctness)"
             ]
             out = _clip_ends(result.stdout or "", 16000).strip()
             err = _clip_ends(result.stderr or "", 4000).strip()
@@ -409,12 +584,17 @@ class ToolExecutor:
                 parts.append("[partial stderr before timeout]\n" + err)
             return "\n".join(parts)
         # Keep the HEAD, not the tail: a full 64x64 grid print is ~13 KB and the agent reads it
-        # top-to-bottom — clipping to the last N chars cut row 0 off, so the model literally could
-        # not see the top of the board (observed: Qwen "the output was truncated, let me look at the
-        # first row"). Cap generously (a full grid + analysis fits) and, if still over, keep BOTH
+        # top-to-bottom — clipping to the last N chars would cut row 0 off, so the model could not
+        # see the top of the board. Cap generously (a full grid + analysis fits) and, if still over, keep BOTH
         # ends with an explicit middle marker so a runaway loop can't flood context but nothing is
         # silently dropped. The run_python tool desc promises "never truncate" — honor it for any
         # realistic print; the cap is only a flood guard.
         out = _clip_ends(result.stdout or "", 16000)
         err = _clip_ends(result.stderr or "", 4000)
-        return out + (f"\n[stderr]\n{err}" if err.strip() else "") or "(no output)"
+        text = out + (f"\n[stderr]\n{err}" if err.strip() else "")
+        if text:
+            return text
+        if result.returncode:
+            return (f"(no output; the process exited with status {result.returncode} — it was "
+                    "probably killed, e.g. for exceeding the memory limit)")
+        return "(no output)"

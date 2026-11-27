@@ -4,5 +4,5 @@ import os as _os
 
 # ARCBaseGame's default RESET semantics allow a RESET at action_count==0 to restart the
 # whole game from level 0. Tycho's harness contract treats RESET as a same-level recovery
-# control, matching the competition wrapper behavior and preventing score/regression drift.
+# control, which keeps completed levels and their score in place.
 _os.environ["ONLY_RESET_LEVELS"] = "true"

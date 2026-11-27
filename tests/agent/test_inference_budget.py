@@ -69,3 +69,5 @@ def test_builder_usage_merges_into_actor_budget_meter() -> None:
     assert agent.token_stats["tokens_out"] == 200
     assert agent.token_stats["cache_write"] == 400
     assert agent.builder.calls == 0
+
+

@@ -101,3 +101,115 @@ def test_plan_script_writes_start_anchored_canonical_artifact(tmp_path) -> None:
     assert "world_model.py changed" in ws.validated_plan_hint(
         [[1]], level=0, turn=1, available=["ACTION1"]
     )
+
+
+def _planned_workspace(tmp_path, world_model: str, start, *, level: int = 0):
+    ws = GameWorkspace(
+        "validated-plan",
+        root=str(tmp_path),
+        render=False,
+        available_actions=["ACTION1"],
+    )
+    ws.record(start, level=level, turn_in_level=0, available=["ACTION1"])
+    ws.write_file("world_model.py", world_model)
+    result = PythonSandbox(runtime="host").run_script(
+        ws.dir, ws.dir / "plan.py", timeout=10, args=("auto",),
+    )
+    assert result.returncode == 0, result.stderr
+    assert (ws.dir / "notes" / "validated_plan.json").exists()
+    return ws
+
+
+def test_level_reset_invalidates_the_validated_plan(tmp_path) -> None:
+    ws = _planned_workspace(tmp_path, WORLD_MODEL, [[0]])
+    assert "next action is ACTION1" in ws.validated_plan_hint(
+        [[0]], level=0, turn=0, available=["ACTION1"]
+    )
+
+    # The plan was followed, ended in GAME_OVER, and the level reset to the same start frame.
+    ws.record([[1]], level=0, turn_in_level=1, action="ACTION1", available=["ACTION1"])
+    ws.record_game_over(
+        level=0, turn_in_level=2, action="ACTION1", prev_grid=[[1]], game_over_grid=[[9]],
+    )
+    ws.reset_level(0, reason="game_over")
+    ws.record([[0]], level=0, turn_in_level=0, available=["ACTION1"])
+
+    assert not (ws.dir / "notes" / "validated_plan.json").exists()
+    assert ws.validated_plan_hint([[0]], level=0, turn=0, available=["ACTION1"]) is None
+    assert ws.validated_plan_hint([[1]], level=0, turn=1, available=["ACTION1"]) is None
+
+
+def test_actor_reset_invalidates_the_plan_but_other_levels_keep_theirs(tmp_path) -> None:
+    ws = _planned_workspace(tmp_path, WORLD_MODEL, [[0]])
+    ws.reset_level(3, reason="actor_reset")          # a different level: not this plan's attempt
+    assert (ws.dir / "notes" / "validated_plan.json").exists()
+
+    ws.reset_level(0, reason="actor_reset")
+    assert not (ws.dir / "notes" / "validated_plan.json").exists()
+
+    # An unreadable handoff is dropped rather than left to be misread later.
+    ws.write_file("notes/validated_plan.json", "{not json")
+    ws.reset_level(0, reason="actor_reset")
+    assert not (ws.dir / "notes" / "validated_plan.json").exists()
+
+
+PARTIAL_RENDER_MODEL = WORLD_MODEL.replace(
+    "return np.asarray([[state.pos]], dtype=np.int16)",
+    "return np.asarray([[state.pos, -1]], dtype=np.int16)   # second cell is not modeled",
+)
+
+
+def test_hint_compares_only_the_cells_the_model_claimed(tmp_path) -> None:
+    ws = _planned_workspace(tmp_path, PARTIAL_RENDER_MODEL, [[0, 7]])
+    artifact = json.loads((ws.dir / "notes" / "validated_plan.json").read_text())
+
+    # Schema is unchanged apart from one optional pointer to the predicted grids.
+    assert artifact["schema_version"] == 1
+    assert artifact["expected_grid_sha256"] == [
+        hashlib.sha256(np.asarray([[1, -1]], dtype=np.int16).tobytes()).hexdigest(),
+        hashlib.sha256(np.asarray([[2, -1]], dtype=np.int16).tobytes()).hexdigest(),
+    ]
+    assert artifact["expected_grids_file"] == "notes/validated_plan_expected.npz"
+
+    # The unclaimed cell may hold anything; the claimed cell must match.
+    assert "matches 1/2 action(s); next action is ACTION1" in ws.validated_plan_hint(
+        [[1, 7]], level=0, turn=1, available=["ACTION1"]
+    )
+    assert "matches 1/2 action(s)" in ws.validated_plan_hint(
+        [[1, 3]], level=0, turn=1, available=["ACTION1"]
+    )
+    assert "matched all 2 action(s)" in ws.validated_plan_hint(
+        [[2, 7]], level=0, turn=2, available=["ACTION1"]
+    )
+    assert "diverged after 1/2" in ws.validated_plan_hint(
+        [[5, 7]], level=0, turn=1, available=["ACTION1"]
+    )
+    # A different shape is a divergence, never a partial match.
+    assert "diverged after 1/2" in ws.validated_plan_hint(
+        [[1, 7, 0]], level=0, turn=1, available=["ACTION1"]
+    )
+
+    # Without the predicted grids the hint falls back to the strict hash comparison.
+    (ws.dir / "notes" / "validated_plan_expected.npz").unlink()
+    assert "diverged after 1/2" in ws.validated_plan_hint(
+        [[1, 7]], level=0, turn=1, available=["ACTION1"]
+    )
+
+
+def test_predicted_grids_from_another_plan_are_not_trusted(tmp_path) -> None:
+    ws = _planned_workspace(tmp_path, PARTIAL_RENDER_MODEL, [[0, 7]])
+    np.savez_compressed(
+        ws.dir / "notes" / "validated_plan_expected.npz",
+        step_0=np.asarray([[-1, -1]], dtype=np.int16),
+        step_1=np.asarray([[-1, -1]], dtype=np.int16),
+    )
+    assert "diverged after 1/2" in ws.validated_plan_hint(
+        [[5, 7]], level=0, turn=1, available=["ACTION1"]
+    )
+
+
+def test_fully_claimed_plan_writes_no_side_file(tmp_path) -> None:
+    ws = _planned_workspace(tmp_path, WORLD_MODEL, [[0]])
+    artifact = json.loads((ws.dir / "notes" / "validated_plan.json").read_text())
+    assert "expected_grids_file" not in artifact
+    assert not (ws.dir / "notes" / "validated_plan_expected.npz").exists()

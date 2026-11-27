@@ -29,12 +29,14 @@ from arcengine import FrameData, GameAction, GameState
 
 from .agent import ActionChoice, Agent
 from .actions import actor_actions, normalize_game_actions
+from .frame_stack import decision_frame, level_was_entered, terminal_frame
 from .scoring import EnvResult, LevelResult
+from tycho.serving.pricing import USAGE_KEYS, price_for, price_schedule_for
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent  # harness/ -> tycho/ -> repo root
 ENV_DIR = REPO_ROOT / "environment_files"
 RESULTS_DIR = REPO_ROOT / "results"
-ACTION_BUDGET_MULTIPLIER = 5  # official eval cutoff: 5 * human_baseline per level
+ACTION_BUDGET_MULTIPLIER = 5  # official evaluation cutoff: 5x the human baseline actions of a level
 
 log = logging.getLogger("tycho.harness")
 
@@ -70,11 +72,23 @@ def _clamped_click_coord(value, default: int = 32) -> int:
 def _committed_action_from_reasoning(reasoning: Optional[dict]) -> Optional[dict]:
     if not isinstance(reasoning, dict):
         return None
+    explicit = reasoning.get("environment_action")
+    if isinstance(explicit, dict) and explicit.get("action"):
+        action = str(explicit["action"]).upper()
+        info = {"action": action}
+        if action == "ACTION6":
+            info["x"] = _clamped_click_coord(explicit.get("col"))
+            info["y"] = _clamped_click_coord(explicit.get("row"))
+        return info
     committed = None
     for item in reasoning.get("tool_trace") or []:
-        if not isinstance(item, dict) or item.get("tool") != "take_action" or not item.get("committed"):
+        if not isinstance(item, dict) or item.get("tool") not in ("take_action", "commit_actions") \
+                or not item.get("committed"):
             continue
         args = item.get("args") if isinstance(item.get("args"), dict) else {}
+        if item.get("tool") == "commit_actions":
+            actions = args.get("actions")
+            args = actions[0] if isinstance(actions, list) and actions else {}
         action = str(args.get("action", "")).upper()
         if not action:
             continue
@@ -126,22 +140,125 @@ def _reasoning_for_replayed_choice(
     }
 
 
+def _first_matching_prior_reasoning(
+    choice: ActionChoice,
+    sources: list[dict[int, dict]],
+    turn_index: int,
+) -> Optional[dict]:
+    """Pick, for one replayed action, the first source whose reasoning describes that action.
+
+    Sources are ordered from most to least authoritative. A source that holds reasoning for a
+    different action at this index (a stale record) is skipped in favour of a later source; only
+    if no source matches is the mismatch marker of the first candidate returned.
+    """
+    first_candidate = None
+    for source in sources:
+        prior = source.get(turn_index)
+        if not prior:
+            continue
+        if _reasoning_matches_replay_choice(prior, choice):
+            return prior
+        if first_candidate is None:
+            first_candidate = prior
+    return _reasoning_for_replayed_choice(choice, first_candidate, turn_index)
+
+
+def _prior_reasoning_by_replay_index(record: dict) -> dict[int, dict]:
+    """Map prior trace reasoning to the action-journal index that produced that trace step.
+
+    The agent's ``reasoning["t"]`` is not a global environment-action counter: harness-owned
+    recovery controls such as the automatic RESET after GAME_OVER do not increment it. Indexing
+    resumed reasoning by that field therefore shifts every later transcript onto the preceding
+    journal action. The trace step's one-based ``turn`` is the stable journal position.
+    """
+
+    out: dict[int, dict] = {}
+    for position, step in enumerate(record.get("trace", [])):
+        if not isinstance(step, dict):
+            continue
+        reasoning = step.get("reasoning")
+        if not isinstance(reasoning, dict):
+            continue
+        # Do not perpetuate a marker produced by an older misaligned repair.
+        if reasoning.get("resume_reasoning_omitted"):
+            continue
+        try:
+            replay_index = int(step.get("turn")) - 1
+        except (TypeError, ValueError):
+            replay_index = position
+        if replay_index < 0:
+            replay_index = position
+        out[replay_index] = reasoning
+    return out
+
+
+def _attach_terminal_reflection_to_trace(
+    trace: list,
+    agent: Agent,
+    reflection: Optional[dict],
+) -> None:
+    """Surface a post-game meta reflection in the final viewable trace step.
+
+    The reflection runs after gameplay, so the ordinary per-action workspace snapshot predates its
+    fixed note file. Refresh only the last snapshot and attach a compact dedicated field.
+    """
+
+    if not trace or not isinstance(reflection, dict):
+        return
+    if reflection.get("status") in (None, "disabled", "already_finalized"):
+        return
+    payload = dict(reflection)
+    ws = getattr(agent, "ws", None)
+    path = payload.get("path")
+    if ws is not None and isinstance(path, str):
+        try:
+            content = ws.read_file(path, max_bytes=8000)
+            if not content.startswith("(no such file"):
+                payload["content"] = content.strip()
+        except Exception:  # noqa: BLE001 -- reflection visibility must remain advisory
+            pass
+    last = trace[-1]
+    reasoning = dict(getattr(last, "reasoning", None) or {})
+    reasoning["terminal_meta_reflection"] = payload
+    if ws is not None and hasattr(ws, "snapshot"):
+        try:
+            reasoning["workspace"] = ws.snapshot(
+                int(getattr(agent, "level", 0) or 0),
+                int(getattr(agent, "turn_in_level", 0) or 0),
+            )
+        except Exception:  # noqa: BLE001 -- retain the reflection payload even without a snapshot
+            pass
+    last.reasoning = reasoning
+
+
 def _grid_to_list(frame) -> Optional[list]:
-    """Innermost grid as plain nested lists (JSON-safe; frame rows may be ndarrays). Uses frame[-1] —
-    the resulting PLAYABLE state after the action (intermediate animation frames are decorative)."""
-    if frame is None or not len(frame):
+    """The next PLAYABLE state after the action, as plain nested lists (JSON-safe; frame rows may be
+    ndarrays). Always ``frame[-1]`` -- intermediate animation frames are decorative. On a level
+    advance this is already the NEW level's first board, not the terminal; use ``_grid_to_terminal``
+    for that. See ``tycho.harness.frame_stack`` for the engine derivation."""
+    grid = decision_frame(frame)
+    if grid is None:
         return None
-    grid = frame[-1]
     return [list(map(int, row)) for row in grid]
 
 
-def _grid_to_first(frame) -> Optional[list]:
-    """frame[0] as plain nested lists. On a level-completing action the engine returns
-    [goal_reached_terminal, ...animation..., new_level_init]; frame[0] is the terminal BEFORE the
-    advance — the goal-reached configuration. (frame[-1] is the next level, which _grid_to_list returns.)"""
-    if frame is None or not len(frame):
+def _grid_to_terminal(frame, *, level_advanced: bool) -> Optional[list]:
+    """The goal-reached / death terminal grid of an engine frame stack, as plain nested lists.
+
+    Thin JSON-safe wrapper over ``tycho.harness.frame_stack.terminal_frame``, which owns the rule
+    and its derivation from ``arcengine.base_game.ARCBaseGame.perform_action``: on a level ADVANCE
+    the terminal is the last OLD-level frame, ``frame[-2]``, because the engine appends the new
+    level's first frame after it; on a final-level WIN or a GAME_OVER nothing follows the terminal
+    and it is ``frame[-1]``. It is never ``frame[0]``, which is merely the first decorative
+    animation tick.
+
+    ``level_advanced`` must say whether a level was ENTERED, not what the terminal state is --
+    ``state != GameState.WIN`` (given a completion) mirrors the engine's own branch and so stays
+    correct when a game completes a level and dies in the same action.
+    """
+    grid = terminal_frame(frame, level_advanced=level_advanced)
+    if grid is None:
         return None
-    grid = frame[0]
     return [list(map(int, row)) for row in grid]
 
 
@@ -193,6 +310,9 @@ class EnvRunRecord:
     error: Optional[str] = None  # set if the game ended on an exception (partial record)
     stop_reason: Optional[str] = None
     inference_budget: Optional[dict] = None
+    # Retained call count, post-game calls excluded from reports, and the interruption overhead
+    # recorded at resumes (see tycho.harness.cost_report). None for agents without a meter.
+    cost_accounting: Optional[dict] = None
     # how many times the world-model builder was invoked this game (actor-pull in orchestrator mode
     # OR harness-fired in trigger mode). None in single mode / when the agent has no builder — so
     # single-mode records are unchanged. Surfaced for orchestration analysis.
@@ -221,6 +341,102 @@ def _finish_replay(agent: Agent, snapshot, game_id: str) -> None:
         )
     agent.restore_state(snapshot)
     log.info("%s: resumed — engine replayed and exact actor/workspace checkpoint restored", game_id)
+
+
+def _meter_state(agent: Agent) -> Optional[dict]:
+    """The agent's cumulative retained-trajectory meter: usage, cost and call count."""
+    state_fn = getattr(agent, "inference_budget_state", None)
+    if not callable(state_fn):
+        return None
+    budget = state_fn()
+    if not isinstance(budget, dict):
+        return None
+    return {
+        "model": budget.get("model"),
+        "usage": {key: int((budget.get("usage") or {}).get(key) or 0) for key in USAGE_KEYS},
+        "cost_usd": budget.get("cost_usd"),
+        "calls": int(getattr(agent, "calls", 0) or 0),
+    }
+
+
+def _record_interruption_overhead(
+    status_store,
+    agent: Agent,
+    *,
+    action_count: int,
+    only_if_spent: bool = False,
+) -> None:
+    """At a (re)start, record what the event log holds beyond the restored meter.
+
+    Those calls were made after the last committed checkpoint and their decision is about to be
+    issued again. They are recorded as interruption overhead; the meter, and with it the reported
+    cost and the per-game cost and call caps, keeps counting the retained trajectory only.
+    """
+    record = getattr(status_store, "record_interruption_overhead", None)
+    if not callable(record):
+        return
+    try:
+        meter = _meter_state(agent)
+        if meter is None:
+            return
+        if only_if_spent and not int(status_store.spend()["all_calls"].get("calls") or 0):
+            return
+        record(
+            retained_calls=meter["calls"],
+            retained_usage=meter["usage"],
+            retained_cost_usd=meter["cost_usd"],
+            action_count=action_count,
+            price=price_for(str(meter["model"] or "")),
+        )
+    except Exception:  # noqa: BLE001 - accounting telemetry must never change game behavior
+        log.warning("could not record interruption overhead", exc_info=True)
+
+
+def _stamp_price_schedule(budget: Optional[dict]) -> Optional[dict]:
+    """Stamp a meter with the schedule of the row that actually priced its model."""
+    if not isinstance(budget, dict) or not budget.get("model"):
+        return budget
+    schedule = price_schedule_for(str(budget["model"]))
+    if schedule is None:
+        return budget
+    return {**budget, "price_schedule": schedule}
+
+
+def _usage_delta(after: dict, before: dict) -> dict:
+    return {key: int(after["usage"][key]) - int(before["usage"][key]) for key in USAGE_KEYS}
+
+
+def _cost_accounting(agent: Agent, status_store, post_game_calls: Optional[dict] = None) -> Optional[dict]:
+    """Everything a reader needs to separate reported cost from the rest of the spend.
+
+    ``retained_calls`` and the record's ``inference_budget`` are the retained-trajectory meter
+    (post-game calls included). ``post_game_calls`` lists calls made after the last action, such
+    as the terminal meta-reflection, which reports exclude. ``interruption_overhead`` is the spend
+    discarded at resumes; it is in neither the meter nor the caps.
+    """
+    meter = _meter_state(agent)
+    if meter is None:
+        return None
+    accounting = {
+        "schema": 1,
+        "retained_calls": meter["calls"],
+        "post_game_calls": post_game_calls or {},
+        "interruption_overhead": None,
+        "all_calls": None,
+    }
+    spend_fn = getattr(status_store, "spend", None)
+    if callable(spend_fn):
+        try:
+            spend = spend_fn()
+            overhead = dict(spend.get("interruption_overhead") or {})
+            overhead.pop("history", None)
+            total = dict(spend.get("all_calls") or {})
+            total.pop("by_call_type", None)
+            accounting["interruption_overhead"] = overhead
+            accounting["all_calls"] = total
+        except Exception:  # noqa: BLE001
+            pass
+    return accounting
 
 
 def _load_arcade(api_key: str = "") -> Arcade:
@@ -267,17 +483,31 @@ def run_env(
     resuming = len(replay) > 0
     # Replayed turns rebuild engine state and frames, but the journal stores actions rather than
     # per-turn call traces. Recover available reasoning from the prior partial record.
-    prior_reasoning = {}
-    if resuming and reasoning_source:
+    # Sources, most authoritative first: the journal's per-step log (written at every commit, so
+    # it also covers steps a killed worker never got into a record), then the prior records in the
+    # order the caller ranked them.
+    prior_reasoning: list[dict[int, dict]] = []
+    if resuming and keep_trace:
         try:
-            import json as _json
-            _pd = _json.loads(Path(reasoning_source).read_text())
-            for _t in _pd.get("trace", []):
-                _r = _t.get("reasoning")
-                if isinstance(_r, dict) and _r.get("t") is not None:
-                    prior_reasoning[_r["t"]] = _r   # key on the stable global turn index
-        except Exception:  # noqa: BLE001 — best-effort; a missing/corrupt partial just leaves it hollow
-            prior_reasoning = {}
+            step_log = journal.step_reasoning() if hasattr(journal, "step_reasoning") else {}
+        except Exception:  # noqa: BLE001 - evidence only; never blocks a resume
+            step_log = {}
+        if step_log:
+            prior_reasoning.append(step_log)
+    if resuming and reasoning_source:
+        import json as _json
+        candidates = (
+            [reasoning_source] if isinstance(reasoning_source, (str, os.PathLike))
+            else list(reasoning_source)
+        )
+        for candidate in candidates:
+            try:
+                _pd = _json.loads(Path(candidate).read_text())
+                by_index = _prior_reasoning_by_replay_index(_pd)
+            except Exception:  # noqa: BLE001 — best-effort; a missing/corrupt partial just leaves it hollow
+                continue
+            if by_index:
+                prior_reasoning.append(by_index)
     # Snapshot decoding has its own narrow compatibility gate. The run supervisor separately checks
     # the immutable score-affecting execution policy before launching this worker.
     from tycho.harness.resume import resume_fingerprint
@@ -315,6 +545,10 @@ def run_env(
         agent.reset(game_id, game_avail)
     if journal is not None:
         journal.init_meta(game_id=game_id, fingerprint=fingerprint, context_mode=ctx_mode)
+    if not resuming:
+        # A worker interrupted before its first committed action leaves calls in the event log and
+        # nothing to replay; this start re-issues that decision from an empty meter.
+        _record_interruption_overhead(status_store, agent, action_count=0, only_if_spent=True)
 
     level_results: list[LevelResult] = []
     truncated: list[int] = []
@@ -346,13 +580,6 @@ def run_env(
         if cur_level >= n_levels:
             stop_reason = "all_levels_accounted"
             break
-        if agent.is_done(frames, frame):
-            stop_reason = getattr(agent, "done_reason", None) or "agent_done"
-            break
-
-        # Budget for the current level.
-        budget = ACTION_BUDGET_MULTIPLIER * baselines[cur_level]
-
         # During REPLAY (turn < len(replay)), the action comes from the journal, NOT the agent —
         # no LLM call, deterministic. When the prefix is exhausted, restore the agent snapshot once
         # and hand back to live play.
@@ -360,6 +587,16 @@ def run_env(
         if resuming and not in_replay and turn == len(replay):
             _finish_replay(agent, snapshot, game_id)
             resuming = False  # only once
+            _record_interruption_overhead(status_store, agent, action_count=len(replay))
+        # Stop conditions (cost and call caps among them) belong to the restored actor. Asking the
+        # not-yet-restored agent would let a game that had already reached its cap take one more
+        # decision after every resume; a replayed action is committed and is never stopped.
+        if not in_replay and agent.is_done(frames, frame):
+            stop_reason = getattr(agent, "done_reason", None) or "agent_done"
+            break
+
+        # Budget for the current level.
+        budget = ACTION_BUDGET_MULTIPLIER * baselines[cur_level]
 
         # A mid-game exception (for example a provider outage or an agent bug)
         # must NOT discard the trace collected so far — break with a partial record
@@ -387,6 +624,10 @@ def run_env(
                 avail = actor_actions(frame.available_actions)
                 choice = agent.choose_action(frames, frame, avail)
 
+            # Snapshot the pre-action decision grid BEFORE stepping: some engines (bp35, lf52)
+            # mutate a previously returned frame array in place, so reading frame.frame after
+            # env.step() can yield a post-action grid.
+            pre_step_grid = _grid_to_list(frame.frame)
             next_frame = env.step(
                 choice.action,
                 data=getattr(choice, "data", None),
@@ -415,7 +656,13 @@ def run_env(
         actions_this_level += 1
 
         if next_frame is None:
-            log.warning("%s: engine returned None at turn %d", game_id, turn)
+            # Not a result: the action was sent but produced no frame, so it is in neither the
+            # trace nor the journal. Flag the record as errored instead of reportable.
+            run_error = (
+                f"EngineReturnedNone: engine returned no frame for {choice.action.name} "
+                f"at turn {turn}"
+            )
+            log.warning("%s: %s", game_id, run_error)
             stop_reason = "engine_returned_none"
             break
         if int(next_frame.levels_completed) < int(completed_so_far):
@@ -438,11 +685,27 @@ def run_env(
 
         if choice.action != GameAction.RESET and next_frame.state == GameState.GAME_OVER:
             ws = getattr(agent, "ws", None)
-            game_over_grid = _grid_to_first(next_frame.frame) or _grid_to_list(next_frame.frame)
-            prev_grid = _grid_to_list(frame.frame)
+            # The death render is normally the LAST frame: lose() only sets state, so by itself it
+            # never arms the extra perform_action iteration that a level advance appends a new-level
+            # frame in. It does NOT disarm one already set, though: if this same action also
+            # completed a level, next_level() armed the advance in the very step() that called
+            # lose(), the engine appended the new level's first board after the death render, and
+            # the death render is frame[-2]. Key on whether a level was ENTERED (state != WIN,
+            # mirroring the engine's own branch), never on state alone -- reading frame[-1] here
+            # would record the next level's opening board as the fatal grid.
+            death_advanced = level_was_entered(
+                next_frame.state,
+                level_completed=int(next_frame.levels_completed) > int(completed_so_far),
+            )
+            game_over_grid = _grid_to_terminal(next_frame.frame, level_advanced=death_advanced)
+            prev_grid = pre_step_grid
             pending_game_over_event = {
                 "level": cur_level,
+                # Cumulative per-level action count (resets and earlier attempts included): an
+                # accounting value, not a frame index. `attempt_turn` (set from the workspace
+                # record below, or by the agent) is the frame the action was committed from.
                 "turn": actions_this_level,
+                "level_action_count": actions_this_level,
                 "action": choice.action.name,
                 "row": getattr(choice, "y", None),
                 "col": getattr(choice, "x", None),
@@ -464,6 +727,8 @@ def run_env(
                     )
                     if isinstance(recorded_event, dict):
                         pending_game_over_event["stem"] = recorded_event.get("stem")
+                        if recorded_event.get("attempt_turn") is not None:
+                            pending_game_over_event["attempt_turn"] = recorded_event["attempt_turn"]
                 except Exception:  # noqa: BLE001 -- bookkeeping must not abort a run
                     pass
 
@@ -493,16 +758,14 @@ def run_env(
             # available prior reasoning, keyed by global turn index (turn-1 after increment).
             step_reasoning = choice.reasoning
             if in_replay and not step_reasoning and prior_reasoning:
-                step_reasoning = _reasoning_for_replayed_choice(
-                    choice, prior_reasoning.get(turn - 1), turn - 1
+                step_reasoning = _first_matching_prior_reasoning(
+                    choice, prior_reasoning, turn - 1
                 )
             trace_grid = None
             if keep_frames:
-                trace_grid = (
-                    (_grid_to_first(next_frame.frame) or _grid_to_list(next_frame.frame))
-                    if next_frame.state == GameState.GAME_OVER
-                    else _grid_to_list(next_frame.frame)
-                )
+                # Always the last frame. On GAME_OVER that IS the death render (lose() appends
+                # nothing after it); otherwise it is the resulting playable state.
+                trace_grid = _grid_to_list(next_frame.frame)
             trace.append(
                 TraceStep(
                     turn=turn,
@@ -534,10 +797,12 @@ def run_env(
                                       row=getattr(choice, "y", None), col=getattr(choice, "x", None))
                 except Exception:  # noqa: BLE001 — never break the run for a bookkeeping write
                     pass
-            # WINNING-TERMINAL EVENT (separate channel, like solved/death evidence). On a
-            # level-completing action the engine returns a frame LIST whose FIRST element is the
-            # goal-reached terminal (the modeled post-action state of the OLD level) and whose LAST is
-            # the next level's init. The terminal is NOT a decision frame (the agent never acts from
+            # WINNING-TERMINAL EVENT (separate channel, like solved/death evidence). The engine
+            # appends renders in strict order (see _grid_to_terminal), so a level-completing action
+            # returns [...old-level animation..., goal_reached_terminal, new_level_init] and the
+            # terminal is frame[-2] — NOT frame[0], which is merely the first animation frame. On the
+            # FINAL level next_level() calls win() instead of arming the advance, nothing is appended
+            # after the terminal, and it is frame[-1]. The terminal is NOT a decision frame (the agent never acts from
             # it), so it is NOT a turn_*.txt; it is the render ground-truth that verify_outcome bridges to:
             # replay the level to the pre-win state, apply the winning action, and require
             # outcome(s_terminal)=="level_complete" AND render(s_terminal)==this observed terminal grid. Recorded
@@ -545,9 +810,13 @@ def run_env(
             # re-enters choose_action).
             if not in_replay and _ws is not None and hasattr(_ws, "record_terminal"):
                 fl = next_frame.frame
+                # WIN == the final level: no new level was entered, so no frame follows the terminal.
+                level_advanced = level_was_entered(next_frame.state, level_completed=True)
                 if isinstance(fl, list) and len(fl) >= 1:
                     try:
-                        _ws.record_terminal(cur_level, _grid_to_first(fl), action=choice.action.name,
+                        _ws.record_terminal(cur_level,
+                                            _grid_to_terminal(fl, level_advanced=level_advanced),
+                                            action=choice.action.name,
                                             row=getattr(choice, "y", None), col=getattr(choice, "x", None))
                     except Exception:  # noqa: BLE001
                         pass
@@ -602,6 +871,15 @@ def run_env(
                 frame_hash=new_key, level=next_frame.levels_completed,
                 state=str(next_frame.state), agent_snapshot=snap,
                 workspace_dir=workspace_dir)
+            if keep_trace and hasattr(journal, "record_step_reasoning"):
+                try:
+                    journal.record_step_reasoning(
+                        turn - 1, action=choice.action.name,
+                        x=getattr(choice, "x", None), y=getattr(choice, "y", None),
+                        reasoning=choice.reasoning)
+                except Exception:  # noqa: BLE001 - the action is committed; the log is evidence only
+                    log.warning("%s: could not log reasoning for step %d", game_id, turn - 1,
+                                exc_info=True)
             if status_store is not None:
                 try:
                     current_score = EnvResult(
@@ -637,7 +915,8 @@ def run_env(
                     builder_invocations=(getattr(agent, "builder_invocations", None)
                                          if getattr(agent, "builder", None) else None),
                     inference_budget=(agent.inference_budget_state()
-                                      if hasattr(agent, "inference_budget_state") else None)))
+                                      if hasattr(agent, "inference_budget_state") else None),
+                    cost_accounting=_cost_accounting(agent, status_store)))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -646,6 +925,45 @@ def run_env(
         if budget_exhausted:
             # Without env-level seeking we cannot skip ahead; stop this env.
             break
+
+    if resuming and turn >= len(replay):
+        # The replayed prefix itself ended the game (the worker was interrupted after its last
+        # action committed but before the record was written). The loop left before handing back
+        # to live play, so restore the actor here: the record must carry the checkpoint's meter,
+        # not that of the fresh agent that only watched the replay.
+        try:
+            _finish_replay(agent, snapshot, game_id)
+            _record_interruption_overhead(status_store, agent, action_count=len(replay))
+        except Exception:  # noqa: BLE001 - keep the replayed result even if the actor is lost
+            log.exception("%s: could not restore the actor after a complete replay", game_id)
+        resuming = False
+
+    finalize_reflection = getattr(agent, "finalize_meta_reflection", None)
+    post_game_calls: dict = {}
+    if callable(finalize_reflection):
+        try:
+            meter_before = _meter_state(agent)
+            reflection = finalize_reflection(
+                stop_reason=stop_reason or "",
+                latest_frame=frame,
+            )
+            meter_after = _meter_state(agent)
+            if meter_before is not None and meter_after is not None \
+                    and meter_after["calls"] > meter_before["calls"]:
+                # The reflection is development feedback issued after the last action. It stays in
+                # the meter; reports exclude it by call type.
+                post_game_calls["terminal_meta_reflection"] = {
+                    "calls": meter_after["calls"] - meter_before["calls"],
+                    "usage": _usage_delta(meter_after, meter_before),
+                    "cost_usd": (
+                        None if meter_after["cost_usd"] is None or meter_before["cost_usd"] is None
+                        else float(meter_after["cost_usd"]) - float(meter_before["cost_usd"])
+                    ),
+                }
+            if keep_trace:
+                _attach_terminal_reflection_to_trace(trace, agent, reflection)
+        except Exception:  # noqa: BLE001 -- development feedback must not alter a scored run
+            log.exception("%s: terminal meta-reflection callback failed", game_id)
 
     # Any levels never reached are implicit 0s; scoring handles missing indices.
     return _build_record(
@@ -657,13 +975,15 @@ def run_env(
         builder_invocations=(getattr(agent, "builder_invocations", None)
                              if getattr(agent, "builder", None) else None),
         inference_budget=(agent.inference_budget_state()
-                          if hasattr(agent, "inference_budget_state") else None))
+                          if hasattr(agent, "inference_budget_state") else None),
+        cost_accounting=_cost_accounting(agent, status_store, post_game_calls))
 
 
 def _build_record(game_id, n_levels, baselines, level_results, frame, resets, elapsed_s,
                   truncated, noop_actions, distinct_frames, revisits, actions_before_first_level,
                   run_error, trace, *, partial, current_level_index=None, current_level_actions=0,
-                  stop_reason=None, builder_invocations=None, inference_budget=None) -> EnvRunRecord:
+                  stop_reason=None, builder_invocations=None, inference_budget=None,
+                  cost_accounting=None) -> EnvRunRecord:
     """Assemble an EnvRunRecord from loop state — used for BOTH the final return and the
     per-level partial snapshots (live viewing). `partial=True` marks a mid-game snapshot."""
     er = EnvResult(game_id=game_id, n_levels=n_levels, levels=level_results,
@@ -704,7 +1024,8 @@ def _build_record(game_id, n_levels, baselines, level_results, frame, resets, el
         actions_before_first_level=actions_before_first_level,
         error=run_error,
         stop_reason=stop_reason,
-        inference_budget=inference_budget,
+        inference_budget=_stamp_price_schedule(inference_budget),
+        cost_accounting=cost_accounting,
         builder_invocations=builder_invocations,
         trace=trace,
         partial=partial,

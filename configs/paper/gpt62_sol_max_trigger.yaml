@@ -1,0 +1,40 @@
+# Updated study (November 2026): GPT-6.2 Sol, reasoning effort max, policy `trigger`.
+# One of 16 study configurations (four models, four policies) with the same limits.
+# See docs/REPRODUCING.md.
+model:
+  backend: openai_responses
+  llm_model: gpt-6.2-sol
+  effort: max
+  # OpenAI Responses API; encrypted reasoning items are held by the client and replayed.
+  openai_stateless_reasoning: true
+  http_timeout: 1800
+  retry_budget_s: 3600
+
+reasoning:
+  effort: max
+  max_tokens: 24000
+  max_llm_calls: 3500
+  max_tool_steps: 40
+  max_inference_cost_per_game: 400
+  max_inference_cost_per_level: 50
+
+vision:
+  vision: true
+  render_scale: 16
+  text_grid: full
+
+context:
+  prompt_caching: true
+  history: tail_evict
+  grid_keep: 3
+  image_keep: 3
+  image_evict_mult: 5
+  image_cap: 20
+  reasoning_keep: 1000
+  context_emergency_soft_tokens: 200000
+
+orchestration:
+  mode: trigger
+
+dev:
+  meta_reflect: true

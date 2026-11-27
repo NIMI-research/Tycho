@@ -370,8 +370,9 @@ def find_workspaces(games: list[str], tmp_root: str | None = None) -> dict:
     """
     import glob
     import os
+    import tempfile
     roots = [tmp_root] if tmp_root else []
-    roots += [os.environ.get("TMPDIR", "/tmp"), "/tmp", "/private/tmp"]
+    roots += [tempfile.gettempdir(), "/tmp", os.path.realpath("/tmp")]
     out = {}
     for g in games:
         best, bestn = None, -1
