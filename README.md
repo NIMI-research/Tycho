@@ -20,6 +20,9 @@ configurations, replay viewer, tests, and compact scorecard evidence.
 
 ## This Release
 
+Version 0.3.0 is version 0.2.0 with the changes listed under
+[Changes After the Study](#changes-after-the-study).
+
 Version 0.2.0 (tag `v0.2.0`) is the harness of the updated study of November 2026
 ([Results](#results)), cleaned up for release: functionality that the study did not use was
 removed. The first public version (0.1.0) is the harness of the first version of the paper.
@@ -117,6 +120,44 @@ completed levels, and action counts are unchanged. The two values marked "est." 
 estimate of builder spend on replayed steps, which was not recorded.
 [`docs/PAPER_RESULTS.md`](docs/PAPER_RESULTS.md) gives the first and the corrected values and
 describes the artifacts in [`artifacts/`](artifacts/).
+
+## Changes After the Study
+
+The results above were produced with version 0.2.0. The configurations in `configs/paper/`
+reproduce the study at tag `v0.2.0`; from version 0.3.0 on they run the harness with the changes
+below. The changes come from a review of the recorded games of the study.
+
+**Corrections.** They make what the harness tells the model accurate and remove dead ends. They
+have no switch.
+
+- *Prompts and tool descriptions.* The `commit_actions` example is one the policy accepts. The
+  level-start message shows the real `init_state` signature and says when no model exists. Verifier
+  output says which frame a turn number names, never rounds a rate to 1.00 or 0.00, and lists
+  terminal cells in the builder kickoff. The planner says when it searched the default action set.
+  The trigger prompt states that a failed model check stops a queued sequence.
+- *Tools.* The edit tools reject a call that omits the text to write. `plan.py` reports honest
+  statuses for a custom planner and checks its arguments. The sandbox keeps output printed before a
+  timeout, states its memory limit, and drops log lines of the container runtime from the stderr
+  it returns.
+- *Bookkeeping.* The no-change tally counts clicks per target and starts over after a visible
+  change. A step that returns to its start grid is not counted as a no-op. The validated-plan hint
+  checks what was executed. Edit feedback names a mismatch on an older level only when one exists.
+  The level consolidation states its reply limit (`TYCHO_LEVEL_SUMMARY_MAX_ROUNDS`, default 3) and
+  answers a builder handoff truthfully. Each recorded call keeps the system prompt it was sent with.
+
+**Design changes.** They are on by default.
+
+| Change | Setting that restores the studied behaviour |
+|---|---|
+| Trigger policy: a failed model check no longer interrupts a sequence committed without a world-model guard; the builder runs once after it | `TYCHO_TRIGGER_INTERRUPT_UNGUARDED=1` |
+| The planner search that runs after a `world_model.py` edit replays the plan it finds and records it as the validated plan | `TYCHO_AUTO_PLAN_RECORD=0` |
+| `commit_actions` accepts a repeat count per action and a reference to the validated plan in place of the action list | `TYCHO_COMMIT_PLAN_REFERENCE=0` |
+| The builder prompt states the render contract of the actor and the coverage rule | none |
+
+One 25-game run with these changes (GPT-6.2 Sol, max, `trigger`) reached 100.00 RHAE with 6,262
+actions, USD 163 and 476 builder calls. The three study runs of that condition used 6,658, 6,618 and
+6,272 actions at USD 135, 144 and 214 with 724, 725 and 702 builder calls; the third is the run
+closest in time to this one. This is a single run and not part of the study.
 
 ## Install
 

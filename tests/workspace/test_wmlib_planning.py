@@ -376,6 +376,42 @@ def test_auto_planner_timeout_is_control_flow_not_model_error() -> None:
         raise AssertionError("planner cancellation was mislabeled as an actions() model error")
 
 
+class NoCandidateModel:
+    """actions() names no candidate; only the planner's default ACTION1 advances the state."""
+
+    @staticmethod
+    def actions(_state):
+        return []
+
+    @staticmethod
+    def transition(state, action):
+        return LinearState(pos=state.pos + (1 if action["action"] == "ACTION1" else 0))
+
+    @staticmethod
+    def outcome(state):
+        return "level_complete" if state.pos >= 2 else "ongoing"
+
+
+def test_diagnostics_count_expansions_that_used_the_default_actions() -> None:
+    for planner in (wmlib.plan_bfs_with_diagnostics, wmlib.plan_astar_with_diagnostics):
+        fallback = planner(NoCandidateModel, LinearState())
+        assert fallback["status"] == "found"
+        assert [a["action"] for a in fallback["plan"]] == ["ACTION1", "ACTION1"]
+        assert fallback["default_action_states"] == 2
+        own = planner(LinearSubgoalModel, LinearState())
+        assert own["status"] == "found" and own["default_action_states"] == 0
+
+    legs = wmlib.plan_subgoals_with_diagnostics(NoCandidateModel, LinearState(), [reach_one, reach_three])
+    assert legs["status"] == "found" and legs["default_action_states"] == 3
+    assert wmlib.DEFAULT_PLANNER_ACTIONS == ("ACTION1", "ACTION2", "ACTION3", "ACTION4")
+
+    report = wmlib.game_over_action_report(NoCandidateModel, state=LinearState())
+    assert wmlib.format_game_over_action_report(report) == (
+        "MODEL_GAME_OVER_ACTIONS: nothing checked — actions(state) returned no candidate action "
+        "from current_state."
+    )
+
+
 def test_plan_templates_explain_grounded_no_plan() -> None:
     checks = _check_plan_templates_explain_grounded_no_plan()
     assert all(checks.values()), checks

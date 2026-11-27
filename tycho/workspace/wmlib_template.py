@@ -693,7 +693,8 @@ def verify(model, root="."):
                     if match.get("render_error"):
                         raise RuntimeError(match["render_error"])
                 except Exception as e:  # noqa: BLE001
-                    msg = f"level {lvl} turn {t['turn']} action {t['action']}: transition()/render() raised {type(e).__name__}: {e}"
+                    msg = (f"level {lvl} resulting frame turn {t['turn']} action {t['action']}: "
+                           f"transition()/render() raised {type(e).__name__}: {e}")
                     if msg not in errors and len(errors) < 8:
                         errors.append(msg)
                     if lvl_first is None:
@@ -898,6 +899,14 @@ def death_events(root="."):
         except Exception:  # noqa: BLE001
             pass
     return sorted(out, key=lambda e: (int(e.get("level", -1)), int(e.get("turn", -1))))
+
+
+def _death_label(ev):
+    """Where a fatal action was taken from, for diagnostics: the frame of its attempt, or for
+    records without ``attempt_turn`` the cumulative action count (which is not a frame index)."""
+    if ev.get("attempt_turn") is not None:
+        return f"pre-action frame turn {int(ev['attempt_turn'])} of its attempt"
+    return f"after {int(ev.get('turn', -1))} action(s) on the level"
 
 
 def _death_turn(ev):
@@ -1128,6 +1137,9 @@ def verify_outcome(model, root="."):
     Returns outcome rates plus terminal render diagnostics. Misfires include:
       ("missed-level-complete"|"false-level-complete"|"missed-game-over"|"false-game-over"|
        "terminal-render", level, turn).
+    The turn of a false-* misfire is the decision frame outcome() was wrong on. The turn of a
+    missed-* or terminal-render misfire is the frame the winning or fatal action was taken from
+    (the pre-action frame). verify() instead labels a transition by its resulting frame.
     """
     fr = frames(root)
     by_level = {}
@@ -1260,7 +1272,8 @@ def verify_outcome(model, root="."):
         # (4) every OBSERVED decision state is non-terminal. Thread to s_pre.
         for i, t in enumerate(turns):
             out = _safe_outcome(
-                model, state, outcome_errors, f"level {lvl} turn {t}", lb["outcome_errors"]
+                model, state, outcome_errors, f"level {lvl} decision frame turn {t}",
+                lb["outcome_errors"]
             )
             if out == OUTCOME_LEVEL_COMPLETE:
                 false_level += 1
@@ -1369,16 +1382,19 @@ def verify_outcome(model, root="."):
                 s_term = model.transition(state, {"action": ev.get("action"),
                                                   "row": ev.get("row"), "col": ev.get("col")})
             except Exception as e:  # noqa: BLE001
-                _add_error(lvl, f"level {lvl} death {turn}: transition() raised {type(e).__name__}: {e}")
+                _add_error(lvl, f"level {lvl} death ({_death_label(ev)}): "
+                                f"transition() raised {type(e).__name__}: {e}")
         elif prev is not None:
             try:
                 state = model.init_state(np.asarray(prev, dtype=np.int16), lvl)
                 s_term = model.transition(state, {"action": ev.get("action"),
                                                   "row": ev.get("row"), "col": ev.get("col")})
             except Exception as e:  # noqa: BLE001
-                _add_error(lvl, f"level {lvl} death {turn}: transition() raised {type(e).__name__}: {e}")
+                _add_error(lvl, f"level {lvl} death ({_death_label(ev)}): "
+                                f"transition() raised {type(e).__name__}: {e}")
         out = _safe_outcome(
-            model, s_term, outcome_errors, f"level {lvl} death {turn}", lb["outcome_errors"]
+            model, s_term, outcome_errors, f"level {lvl} death ({_death_label(ev)})",
+            lb["outcome_errors"]
         )
         if out == OUTCOME_GAME_OVER:
             game_over_hits += 1
@@ -1449,14 +1465,25 @@ def _planner_successor(model, state, action):
     return model.transition(source, action)
 
 
-def _acts(model, state):
+# What a planner expands when actions(state) returns nothing.
+DEFAULT_PLANNER_ACTIONS = ("ACTION1", "ACTION2", "ACTION3", "ACTION4")
+
+
+def _acts(model, state, fallback=None):
+    """Candidate actions for one planner expansion.
+
+    When actions(state) returns no candidate the planner searches DEFAULT_PLANNER_ACTIONS instead.
+    `fallback` (a dict) counts those expansions under "states", so the diagnostics can say that
+    the default set was used rather than the model's own candidates."""
     try:
         raw_actions = list(model.actions(state))
     except Exception as e:  # noqa: BLE001
         raise RuntimeError(f"actions(state) raised {type(e).__name__}: {e}") from e
     if raw_actions:
         return [_norm_action(a, strict=True) for a in raw_actions]
-    return [{"action": x, "row": None, "col": None} for x in ("ACTION1", "ACTION2", "ACTION3", "ACTION4")]
+    if fallback is not None:
+        fallback["states"] = fallback.get("states", 0) + 1
+    return [{"action": x, "row": None, "col": None} for x in DEFAULT_PLANNER_ACTIONS]
 
 
 def _norm_action(a, *, strict=False):
@@ -1553,6 +1580,9 @@ def format_game_over_action_report(report):
     checked = int(report.get("checked") or 0)
     fatal = int(report.get("fatal") or 0)
     if fatal == 0:
+        if checked == 0 and not report.get("errors") and not report.get("truncated"):
+            return ("MODEL_GAME_OVER_ACTIONS: nothing checked — actions(state) returned no "
+                    "candidate action from current_state.")
         suffix = " (scan truncated)" if report.get("truncated") else ""
         if report.get("errors"):
             suffix += " errors: " + "; ".join(report["errors"][:2])
@@ -1600,22 +1630,27 @@ def plan_bfs_with_diagnostics(model, start, target=None, max_nodes=20000, prune_
       found                 plan reached target
       no_plan_exhausted     reachable state graph was exhausted within max_nodes
       no_plan_within_budget max_nodes stopped search while a frontier remained
+    default_action_states counts the expansions where actions(state) returned nothing and the
+    default ACTION1-ACTION4 set was searched instead.
     """
     target = _target(model, target)
     q = deque([(start, [])]); seen = {_planner_key(model, start)}; n = 0; errors = []
+    fallback = {"states": 0}
     while q and n < max_nodes:
         st, path = q.popleft(); n += 1
         if _is_target(target, st):
             return {"status": "found", "plan": path, "expanded_nodes": n,
-                    "frontier_remaining": bool(q), "seen_states": len(seen), "errors": errors}
+                    "frontier_remaining": bool(q), "seen_states": len(seen), "errors": errors,
+                    "default_action_states": fallback["states"]}
         if prune_game_over and _should_prune(model, st):
             continue
         try:
-            actions = _acts(model, st)
+            actions = _acts(model, st, fallback)
         except Exception as e:  # noqa: BLE001
             return {"status": "actions_error", "plan": None, "expanded_nodes": n,
                     "frontier_remaining": bool(q), "seen_states": len(seen),
-                    "errors": [f"{type(e).__name__}: {e}"]}
+                    "errors": [f"{type(e).__name__}: {e}"],
+                    "default_action_states": fallback["states"]}
         for a in actions:
             try:
                 nx = _planner_successor(model, st, a)
@@ -1628,7 +1663,8 @@ def plan_bfs_with_diagnostics(model, start, target=None, max_nodes=20000, prune_
                 seen.add(k); q.append((nx, path + [a]))
     status = "no_plan_within_budget" if q else "no_plan_exhausted"
     return {"status": status, "plan": None, "expanded_nodes": n,
-            "frontier_remaining": bool(q), "seen_states": len(seen), "errors": errors}
+            "frontier_remaining": bool(q), "seen_states": len(seen), "errors": errors,
+            "default_action_states": fallback["states"]}
 
 
 def plan_bfs(model, start, target=None, max_nodes=20000, prune_game_over=True):
@@ -1647,11 +1683,14 @@ def plan_astar_with_diagnostics(model, start, target=None, heuristic=None,
       found                 plan reached target
       no_plan_exhausted     reachable state graph was exhausted within max_nodes
       no_plan_within_budget max_nodes stopped search while a frontier remained
+    default_action_states counts the expansions where actions(state) returned nothing and the
+    default ACTION1-ACTION4 set was searched instead.
     """
     target = _target(model, target)
     h = heuristic or (lambda _s: 0); cnt = 0
     pq = [(h(start), 0, cnt, start, [])]
     best = {_planner_key(model, start): 0}; n = 0; errors = []
+    fallback = {"states": 0}
     while pq and n < max_nodes:
         _, g, _, st, path = heapq.heappop(pq)
         if best.get(_planner_key(model, st)) != g:
@@ -1659,15 +1698,17 @@ def plan_astar_with_diagnostics(model, start, target=None, heuristic=None,
         n += 1
         if _is_target(target, st):
             return {"status": "found", "plan": path, "expanded_nodes": n,
-                    "frontier_remaining": bool(pq), "seen_states": len(best), "errors": errors}
+                    "frontier_remaining": bool(pq), "seen_states": len(best), "errors": errors,
+                    "default_action_states": fallback["states"]}
         if prune_game_over and _should_prune(model, st):
             continue
         try:
-            actions = _acts(model, st)
+            actions = _acts(model, st, fallback)
         except Exception as e:  # noqa: BLE001
             return {"status": "actions_error", "plan": None, "expanded_nodes": n,
                     "frontier_remaining": bool(pq), "seen_states": len(best),
-                    "errors": [f"{type(e).__name__}: {e}"]}
+                    "errors": [f"{type(e).__name__}: {e}"],
+                    "default_action_states": fallback["states"]}
         for a in actions:
             try:
                 nx = _planner_successor(model, st, a)
@@ -1682,7 +1723,8 @@ def plan_astar_with_diagnostics(model, start, target=None, heuristic=None,
             heapq.heappush(pq, (ng + h(nx), ng, cnt, nx, path + [a]))
     status = "no_plan_within_budget" if pq else "no_plan_exhausted"
     return {"status": status, "plan": None, "expanded_nodes": n,
-            "frontier_remaining": bool(pq), "seen_states": len(best), "errors": errors}
+            "frontier_remaining": bool(pq), "seen_states": len(best), "errors": errors,
+            "default_action_states": fallback["states"]}
 
 
 def plan_astar(model, start, target=None, heuristic=None, max_nodes=20000, prune_game_over=True):
@@ -1749,6 +1791,96 @@ def validate_plan(model, start, plan, target=None, capture_renders=False):
     }
 
 
+VALIDATED_PLAN_PATH = "notes/validated_plan.json"
+VALIDATED_PLAN_GRIDS_PATH = "notes/validated_plan_expected.npz"
+
+
+def _write_validated_plan(model, plan, renders, method, elapsed, recorded_by=None):
+    """Persist a compact, anchored plan handoff for the actor and later diagnostics.
+
+    Call it only with a plan that validate_plan() accepted: `plan` and `renders` are that call's
+    normalized actions and captured renders. The artifact is anchored to the current frame and to
+    the bytes of world_model.py, which is what the plan-tracking hints check before following it.
+    plan.py and the automatic search after a model edit both record through this function;
+    `recorded_by` names a recorder other than plan.py. Returns the artifact path, or None when
+    there is no current frame to anchor to.
+    """
+    import hashlib
+
+    key = current_frame_key()
+    grid = current_grid()
+    if key is None or grid is None:
+        return None
+    os.makedirs("notes", exist_ok=True)
+    model_bytes = open("world_model.py", "rb").read()
+    artifact = {
+        "schema_version": 1,
+        "status": "validated",
+        "method": method,
+        "start": {
+            "level": int(key[0]),
+            "turn": int(key[1]),
+            "grid_sha256": hashlib.sha256(np.asarray(grid, dtype=np.int16).tobytes()).hexdigest(),
+        },
+        "world_model_sha256": hashlib.sha256(model_bytes).hexdigest(),
+        "plan_length": len(plan),
+        "actions": plan,
+        "expected_grid_sha256": [
+            hashlib.sha256(np.asarray(render, dtype=np.int16).tobytes()).hexdigest()
+            for render in renders
+        ],
+        "validation": "canonical world_model replay reached level_complete",
+        "elapsed_s": round(float(elapsed), 3),
+    }
+    if recorded_by:
+        artifact["recorded_by"] = str(recorded_by)
+    # An earlier plan must never be read together with this plan's predicted grids.
+    for earlier in (VALIDATED_PLAN_PATH, VALIDATED_PLAN_GRIDS_PATH):
+        try:
+            os.remove(earlier)
+        except FileNotFoundError:
+            pass
+    if any((np.asarray(render) == UNKNOWN).any() for render in renders):
+        # A predicted grid with unclaimed (UNKNOWN) cells never hashes equal to an observation.
+        # Keep the predicted grids next to the artifact so the plan follower can compare only the
+        # cells the model claimed. The hashes above still identify each grid.
+        np.savez_compressed(VALIDATED_PLAN_GRIDS_PATH, **{
+            f"step_{i}": np.asarray(render, dtype=np.int16) for i, render in enumerate(renders)
+        })
+        artifact["expected_grids_file"] = VALIDATED_PLAN_GRIDS_PATH
+    with open(VALIDATED_PLAN_PATH, "w") as f:
+        json.dump(artifact, f, separators=(",", ":"))
+    return VALIDATED_PLAN_PATH
+
+
+def _discard_validated_plan_of_earlier_model():
+    """Remove a recorded plan that was validated against a different world_model.py.
+
+    That is the staleness the plan-tracking hints already apply: such a plan is reported as out
+    of date and never followed. Returns "absent" (no artifact), "removed", "kept" (validated
+    against the current file), or "unreadable" (not provably stale, so left alone).
+    """
+    import hashlib
+
+    if not os.path.exists(VALIDATED_PLAN_PATH):
+        return "absent"
+    try:
+        recorded = json.load(open(VALIDATED_PLAN_PATH)).get("world_model_sha256")
+        current = hashlib.sha256(open("world_model.py", "rb").read()).hexdigest()
+    except Exception:  # noqa: BLE001
+        return "unreadable"
+    if not isinstance(recorded, str):
+        return "unreadable"
+    if recorded == current:
+        return "kept"
+    for stale in (VALIDATED_PLAN_PATH, VALIDATED_PLAN_GRIDS_PATH):
+        try:
+            os.remove(stale)
+        except FileNotFoundError:
+            pass
+    return "removed"
+
+
 def _subgoal_label(goal, index):
     name = getattr(goal, "__name__", None)
     if name and name != "<lambda>":
@@ -1773,8 +1905,10 @@ def plan_subgoals_with_diagnostics(model, start, subgoals, heuristic=None, max_n
     full = []
     labels = [_subgoal_label(gt, i) for i, gt in enumerate(goals)]
     leg_lengths = []
+    default_action_states = 0
     for i, gt in enumerate(goals):
         leg_diag = plan_astar_with_diagnostics(model, st, gt, heuristic, max_nodes)
+        default_action_states += int(leg_diag.get("default_action_states") or 0)
         leg = leg_diag.get("plan") if leg_diag.get("status") == "found" else None
         if leg is None:
             return {
@@ -1791,6 +1925,7 @@ def plan_subgoals_with_diagnostics(model, start, subgoals, heuristic=None, max_n
                 "failed_expanded_nodes": leg_diag.get("expanded_nodes"),
                 "failed_frontier_remaining": leg_diag.get("frontier_remaining"),
                 "failed_errors": leg_diag.get("errors") or [],
+                "default_action_states": default_action_states,
             }
         try:
             for a in leg:
@@ -1807,6 +1942,7 @@ def plan_subgoals_with_diagnostics(model, start, subgoals, heuristic=None, max_n
                 "failed_label": labels[i],
                 "completed_prefix_len": len(full),
                 "failed_reason": f"transition_error:{type(e).__name__}: {e}",
+                "default_action_states": default_action_states,
             }
         full += leg
         leg_lengths.append(len(leg))
@@ -1817,6 +1953,7 @@ def plan_subgoals_with_diagnostics(model, start, subgoals, heuristic=None, max_n
         "subgoal_labels": labels,
         "leg_lengths": leg_lengths,
         "completed_prefix_len": len(full),
+        "default_action_states": default_action_states,
     }
 
 

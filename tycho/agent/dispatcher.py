@@ -7,12 +7,17 @@ firing exactly when the builder needs more attempts (early-level evidence accumu
 breakthrough). The natural circuit breaker is the game's overall LLM budget — `self.max_calls` —
 which agent.py checks before each builder run.
 
+A failing probe does not always run the builder at once. While a sequence committed without a
+world-model guard is still executing, agent.py records the failure on that sequence, lets it run
+on, and fires the builder once when it has ended (TYCHO_TRIGGER_INTERRUPT_UNGUARDED restores the
+immediate stop). The helpers below carry the recorded cause across that gap.
+
 Only `trigger` mode constructs a `TriggerDispatcher`; other policies do not enter this path.
 """
 
 from __future__ import annotations
 
-from tycho.agent.wm_signal import wm_signal
+from tycho.agent.wm_signal import min_coverage, wm_signal
 
 
 class TriggerDispatcher:
@@ -78,6 +83,27 @@ class TriggerDispatcher:
         """Record that the builder fired on `level`."""
         self._fires_this_level[level] = self._fires_this_level.get(level, 0) + 1
 
+    # --- a builder run deferred to the end of a queued sequence ---------------------------------
+    def failure_record(self) -> dict:
+        """What the last failing probe found, in a JSON-safe form that can wait for the builder."""
+        return {"cause": self._last_cause, "detail": dict(self._last_detail or {})}
+
+    def restore_failure(self, record: dict) -> None:
+        """Make a remembered failure the cause trigger_reason() describes."""
+        self._last_cause = (record or {}).get("cause") or "dynamics"
+        self._last_detail = dict((record or {}).get("detail") or {})
+
+    def note_probe_not_run(self) -> dict:
+        """Count an executed action whose check was not run because a failure is already on
+        record for the queued sequence. Returns the per-turn trace record."""
+        self.probe_status_counts["not_run"] = self.probe_status_counts.get("not_run", 0) + 1
+        self.last_signal = {
+            "probe_status": "not_run",
+            "fired": False,
+            "builder": "deferred_to_sequence_end",
+        }
+        return self.last_signal
+
     def trigger_reason(self, level: int) -> str:
         """A WHY string for the builder kickoff, tailored to the cause recorded by should_fire().
         Detail (first divergence / outcome misfires) is in the auto-attached [verify state] block."""
@@ -104,8 +130,9 @@ class TriggerDispatcher:
         if self._last_cause == "outcome_terminal_render":
             return (f"[auto-trigger #{n} this level — TERMINAL RENDER] Dynamics look right and outcome() "
                     f"recognises the solved terminal, but the modeled post-winning-action state does NOT "
-                    f"render the observed winning grid. The [verify state] block shows "
-                    f"terminal_render_exact<1.0. Fix transition()/render() at the winning action so the "
+                    f"render the observed winning grid, or claims less than {min_coverage():.2f} of its "
+                    f"cells. The [verify state] block shows terminal_render_exact<1.0 or the terminal "
+                    f"render coverage. Fix transition()/render() at the winning action so the "
                     f"terminal model is grounded in the actual frame the API returned.")
         if self._last_cause == "outcome_invalid":
             return (f"[auto-trigger #{n} this level — OUTCOME] Dynamics look right, but outcome() raised "
@@ -133,17 +160,19 @@ class TriggerDispatcher:
                     "[verify state] block lists what was raised), then re-check verify.py.")
         if reason == "low_coverage":
             cov = d.get("coverage")
-            cov_s = "" if cov is None else f" (prediction_coverage={float(cov):.2f})"
+            cov_s = "" if cov is None else f"prediction_coverage={float(cov):.2f}, "
             return (f"{scope}: every cell the model claims matches, but render() leaves too many "
-                    f"cells UNKNOWN to count as a prediction{cov_s}. Claim the cells the model can "
-                    "actually predict; details are in the [verify state] block.")
+                    f"cells UNKNOWN to count as a prediction ({cov_s}this check requires "
+                    f"{min_coverage():.2f}). Claim the cells the model can actually predict; details "
+                    "are in the [verify state] block.")
         if reason == "mismatch" and d.get("level") is not None and d.get("turn") is not None:
             act = f" (action {d['action']})" if d.get("action") else ""
             score = ""
             if d.get("matched") is not None and d.get("evaluated") is not None:
                 score = f" {d['matched']}/{d['evaluated']} graded transitions match."
+            # the turn of a failing transition is that of the frame the action produced
             return (f"{scope} and it does not reproduce them: the first failing transition is "
-                    f"level {d['level']} turn {d['turn']}{act}.{score} The check is retrospective, so "
+                    f"level {d['level']} resulting frame turn {d['turn']}{act}.{score} The check is retrospective, so "
                     "this is not necessarily the action that was just committed. Fix "
                     "init_state/transition/render so simulation_accuracy returns to 1.0 (the "
                     "[verify state] block and python verify.py show the first divergence).")

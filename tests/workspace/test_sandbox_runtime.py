@@ -73,10 +73,14 @@ def test_container_command_has_fixed_isolation_policy(tmp_path, monkeypatch) -> 
     assert "nofile=256:256" in command
     assert "fsize=16777216:16777216" in command
     assert not any("API_KEY" in value for value in command)
-    assert command[-4:] == [
+    assert ["--memory", sandbox_module.CONTAINER_MEMORY_LIMIT] == command[
+        command.index("--memory") : command.index("--memory") + 2
+    ]
+    assert command[-5:] == [
         "example/sandbox@sha256:123",
         "python",
         "-B",
+        "-u",
         "/workspace/probe.py",
     ]
 
@@ -102,7 +106,7 @@ def test_bubblewrap_command_has_fixed_isolation_policy(tmp_path, monkeypatch) ->
     assert [str(tmp_path.resolve()), "/workspace"] == command[
         command.index("--bind") + 1 : command.index("--bind") + 3
     ]
-    assert command[-2:] == ["-B", "/workspace/probe.py"]
+    assert command[-3:] == ["-B", "-u", "/workspace/probe.py"]
 
 
 def test_host_runner_executes_workspace_source(tmp_path) -> None:
@@ -139,6 +143,192 @@ def test_timeout_returns_partial_output_and_cleans_source(tmp_path) -> None:
     assert result.timed_out
     assert result.stdout.strip() == "before"
     assert not list(Path(tmp_path).glob(".tycho-run-*.py"))
+
+
+def test_output_printed_without_a_flush_survives_a_timeout(tmp_path) -> None:
+    """Block-buffered stdout lost everything a program printed before it was stopped."""
+    runner = PythonSandbox(runtime="host")
+
+    assert runner.command(tmp_path, _script(tmp_path), name="unused")[1:3] == ["-B", "-u"]
+    result = runner.run_source(
+        tmp_path,
+        "import time\nprint('before the search')\ntime.sleep(30)\n",
+        timeout=1.5,
+    )
+
+    assert result.timed_out
+    assert result.stdout.strip() == "before the search"
+
+
+def _script(tmp_path) -> Path:
+    script = tmp_path / "probe.py"
+    script.write_text("print('ok')\n")
+    return script
+
+
+# Synthetic lines in the shape of a container client's structured log.
+_CLIENT_LOG_LINES = [
+    'time="2026-01-02T03:04:05+01:00" level=warning msg="example warning" '
+    'detail="a \\"quoted\\" value"',
+    'time="2026-01-02T03:04:05Z" level=error msg="example error: not found"',
+    'time="2026-01-02T03:04:05Z" level=warning msg="example retry" attempt=2 source=example',
+]
+# Lines that only a pattern from TYCHO_SANDBOX_STDERR_IGNORE removes.
+_CONFIGURED_LINES = [
+    "example-client: connection reused",
+    "example-client: 3 warnings",
+]
+_CONFIGURED_PATTERNS = r"example-client: connection \w+;;example-client: \d+ warnings"
+_INFRASTRUCTURE_LINES = _CLIENT_LOG_LINES + _CONFIGURED_LINES
+
+
+@pytest.fixture
+def configured_patterns(monkeypatch) -> None:
+    monkeypatch.setenv(sandbox_module.STDERR_IGNORE_ENV, _CONFIGURED_PATTERNS)
+
+
+def test_infrastructure_lines_are_separated_from_the_program_stderr(configured_patterns) -> None:
+    program = [
+        "Traceback (most recent call last):",
+        '  File "/workspace/solver.py", line 3, in <module>',
+        "MemoryError",
+        # Not an infrastructure line: another level, text before or after the pattern, a
+        # message that only resembles one, an empty line.
+        'time="2026-01-02T03:04:05Z" level=info msg="started"',
+        'time="2026-01-02T03:04:05Z" level=fatal msg="stopped"',
+        'print: time="2026-01-02T03:04:05Z" level=warning msg="x"',
+        'time="2026-01-02T03:04:05Z" level=warning msg="x" and then free text',
+        'level=warning msg="example warning"',
+        "example warning",
+        "my-example-client: connection reused",
+        "example-client: connection",
+        "note: example-client: 3 warnings",
+        "",
+    ]
+    mixed = [program[0], _INFRASTRUCTURE_LINES[0], *program[1:3], *_INFRASTRUCTURE_LINES[1:],
+             *program[3:], _INFRASTRUCTURE_LINES[3]]
+
+    kept, removed = sandbox_module.split_infrastructure_stderr("\n".join(mixed) + "\n")
+
+    assert kept == "\n".join(program) + "\n"
+    assert removed == "\n".join(
+        [_INFRASTRUCTURE_LINES[0], *_INFRASTRUCTURE_LINES[1:], _INFRASTRUCTURE_LINES[3]]) + "\n"
+    assert sandbox_module.split_infrastructure_stderr("") == ("", "")
+    # Windows line ends, and a last line without a line end.
+    assert sandbox_module.split_infrastructure_stderr(
+        "warn\r\n" + _INFRASTRUCTURE_LINES[3] + "\r\n" + _INFRASTRUCTURE_LINES[4]
+    ) == ("warn\r\n", _INFRASTRUCTURE_LINES[3] + "\r\n" + _INFRASTRUCTURE_LINES[4])
+
+
+def _stderr_program(lines: list[str], *, then: str = "") -> str:
+    """A program that prints one result, a warning of its own and `lines` to stderr."""
+    return (
+        "import sys\n"
+        "print('first result')\n"
+        "print('warning from the program', file=sys.stderr)\n"
+        + "".join(f"print({line!r}, file=sys.stderr)\n" for line in lines)
+        + then
+    )
+
+
+def test_configured_patterns_are_optional_and_checked(monkeypatch) -> None:
+    text = "\n".join([*_CONFIGURED_LINES, _CLIENT_LOG_LINES[0]]) + "\n"
+
+    # Without the setting only the built-in pattern applies.
+    monkeypatch.delenv(sandbox_module.STDERR_IGNORE_ENV, raising=False)
+    assert sandbox_module.split_infrastructure_stderr(text) == (
+        "\n".join(_CONFIGURED_LINES) + "\n", _CLIENT_LOG_LINES[0] + "\n")
+    # Patterns may be separated by ;; or by a newline; empty entries are skipped.
+    for value in (_CONFIGURED_PATTERNS, _CONFIGURED_PATTERNS.replace(";;", "\n") + "\n;;"):
+        monkeypatch.setenv(sandbox_module.STDERR_IGNORE_ENV, value)
+        assert sandbox_module.split_infrastructure_stderr(text) == ("", text)
+    # A pattern has to match the whole line.
+    monkeypatch.setenv(sandbox_module.STDERR_IGNORE_ENV, "example-client")
+    assert sandbox_module.split_infrastructure_stderr(_CONFIGURED_LINES[0] + "\n")[1] == ""
+    monkeypatch.setenv(sandbox_module.STDERR_IGNORE_ENV, "example-client: (")
+    with pytest.raises(SandboxError, match="TYCHO_SANDBOX_STDERR_IGNORE"):
+        sandbox_module.split_infrastructure_stderr(text)
+
+
+def test_stderr_ignore_setting_is_registered() -> None:
+    from tycho.config.run_config import BUILTIN_CONFIG_KEYS
+
+    key = next(key for key in BUILTIN_CONFIG_KEYS if key.env == sandbox_module.STDERR_IGNORE_ENV)
+    assert (key.section, key.default) == ("runtime", "")
+
+
+@pytest.mark.parametrize("runtime", ["host", "compat-cli"])
+def test_run_returns_the_program_stderr_without_infrastructure_lines(
+    tmp_path, monkeypatch, runtime, configured_patterns
+) -> None:
+    """The lines are kept out of stderr under every runtime, not only after a timeout."""
+    monkeypatch.setattr(sandbox_module, "_runtime_usable", lambda *args, **kwargs: True)
+    runner = PythonSandbox(runtime=runtime, image="example/sandbox")
+    host = PythonSandbox(runtime="host")
+    # Run the program directly, also through the container code path of run_script.
+    monkeypatch.setattr(
+        runner, "command",
+        lambda ws, script, *, name, args=(): host.command(ws, script, name=name, args=args),
+    )
+
+    result = runner.run_source(tmp_path, _stderr_program(_INFRASTRUCTURE_LINES), timeout=20)
+
+    assert not result.timed_out and result.returncode == 0
+    assert result.stdout == "first result\n"
+    assert result.stderr == "warning from the program\n"
+    assert result.runtime_stderr == "\n".join(_INFRASTRUCTURE_LINES) + "\n"
+
+    only_noise = runner.run_source(
+        tmp_path,
+        "import sys\n" + "".join(
+            f"print({line!r}, file=sys.stderr)\n" for line in _CONFIGURED_LINES),
+        timeout=20,
+    )
+    assert (only_noise.stdout, only_noise.stderr) == ("", "")
+
+
+def test_timed_out_container_run_returns_stderr_without_the_cleanup_warning(
+    tmp_path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(sandbox_module, "_runtime_usable", lambda *args, **kwargs: True)
+    runner = PythonSandbox(runtime="compat-cli", image="example/sandbox")
+    host = PythonSandbox(runtime="host")
+    # Run the program directly, but through the container code path of run_script.
+    monkeypatch.setattr(
+        runner, "command",
+        lambda ws, script, *, name, args=(): host.command(ws, script, name=name, args=args),
+    )
+    removed: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        removed.append(list(command))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(sandbox_module.subprocess, "run", fake_run)
+    source = _stderr_program(_CLIENT_LOG_LINES[:2], then="import time\ntime.sleep(30)\n")
+
+    result = runner.run_source(tmp_path, source, timeout=1.5)
+
+    assert result.timed_out
+    assert removed and removed[0][:3] == ["compat-cli", "rm", "-f"]
+    assert result.stdout == "first result\n"
+    assert result.stderr == "warning from the program\n"
+    assert result.runtime_stderr == "\n".join(_CLIENT_LOG_LINES[:2]) + "\n"
+
+
+def test_failed_check_reports_what_the_runtime_logged(monkeypatch) -> None:
+    """The lines are kept apart, not discarded: a failing runtime check still shows them."""
+    runner = PythonSandbox(runtime="host")
+    monkeypatch.setattr(runner, "runtime", "compat-cli")
+    monkeypatch.setattr(
+        runner, "run_source",
+        lambda *args, **kwargs: SandboxResult("", "", 125, runtime_stderr=_CLIENT_LOG_LINES[1] + "\n"),
+    )
+
+    with pytest.raises(SandboxError, match="example error: not found"):
+        runner.check()
 
 
 def test_runner_normalizes_host_paths_in_output(tmp_path) -> None:

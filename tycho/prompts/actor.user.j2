@@ -3,7 +3,8 @@
       header              : "=== Level L, turn N (state=…; available actions=[…]) ==="
       turn_in_level, level
       frame_boundary      : game_start, level_start, attempt_restart, or None
-      wm_is_seed          : the actor owns world_model.py and it is still the unedited seed template
+      wm_is_seed          : world_model.py is still the unedited seed template (the wording says
+                            who has not written it: the actor, or the builder in orch/trigger)
       ld                  : "level_<L>"
       grid_text           : the inlined grid (when show_grid)
       show_grid, show_diff
@@ -12,6 +13,9 @@
       diff                : the diff text (empty on turn 0)
       no_op               : last action changed nothing
       last_action         : for the no-op message
+      no_op_repeats       : how often this control (a click: this target cell) has given no
+                            visible change since it last changed the grid on this level
+      no_op_subject       : that control as counted, e.g. "ACTION6 at (row=3, col=4)"
       completed_sequence_length : >1 when this frame follows a completed multi-action commitment
       plan_hint           : guarded next action from a canonically validated plan, or None
       turn3               : f"{turn_in_level:03d}" (the zero-padded turn, for file paths)
@@ -23,9 +27,10 @@
 {% if wm_variant == 'none' %}
 A new, likely harder level begins now — a fresh grid. Your conversation was cleared at the boundary; carry-forward is on disk. If notes/level_{{ level - 1 }}_insights.md exists, read it before acting.
 {% elif wm_is_seed | default(false) %}
-A new, likely harder level begins now — a fresh grid. Your conversation was cleared at the boundary; carry-forward is on disk. If notes/level_{{ level - 1 }}_insights.md exists, read it. world_model.py is still the unedited seed template; it models nothing yet.
+A new, likely harder level begins now — a fresh grid. Your conversation was cleared at the boundary; carry-forward is on disk. If notes/level_{{ level - 1 }}_insights.md exists, read it. {% if wm_variant in ('orch', 'trigger') %}world_model.py is still the unedited seed template; the builder has not written a model yet.{% else %}world_model.py is still the unedited seed template; it models nothing yet. The file persists across levels and is only changed by your own edits.{% endif %}
+
 {% else %}
-A new, likely harder level begins now — a fresh grid. Your conversation was cleared at the boundary; carry-forward is on disk. If notes/level_{{ level - 1 }}_insights.md exists, read it. If you have derived a reliable world model for the game, then use it before acting. You can also check the new init frame and whether init_state() still holds.
+A new, likely harder level begins now — a fresh grid. Your conversation was cleared at the boundary; carry-forward is on disk. If notes/level_{{ level - 1 }}_insights.md exists, read it. If you have derived a reliable world model for the game, then use it before acting. You can also check the new init frame and whether init_state(grid0, level) still holds for it.
 {% endif %}
 {% elif frame_boundary == 'attempt_restart' %}
 This is the fresh playable frame for the restarted attempt of level {{ level }}.
@@ -47,7 +52,7 @@ The full grid is not inlined for this turn. Read it from {{ ld }}/turn_{{ turn3 
 {% if completed_sequence_length %}
 The final item in the completed {{ completed_sequence_length }}-action sequence ({{ last_action }}) produced no visible cell changes. Other items in that sequence may have changed the grid; use the aggregate sequence result above for the full action-by-action evidence. The unchanged final grid does not prove this last item had no hidden effect.
 {% else %}
-Your last action ({{ last_action }}) produced no visible cell changes; the current grid is identical to the previous frame. This does not prove the action had no effect, because hidden counters/state can still change.{% if no_op_repeats is defined and no_op_repeats and no_op_repeats > 1 %} {{ last_action }} has now produced no visible change {{ no_op_repeats }} times on this level; treat it as inert here unless you have a specific reason to expect a hidden effect, and test a different control or target instead.{% endif %} Use this as evidence before repeating the same action or target.
+Your last action ({{ last_action }}) produced no visible cell changes; the current grid is identical to the previous frame. This does not prove the action had no effect, because hidden counters/state can still change.{% if no_op_repeats is defined and no_op_repeats and no_op_repeats > 1 %} {{ no_op_subject | default(last_action, true) }} has now produced no visible change {{ no_op_repeats }} times on this level; treat it as inert here unless you have a specific reason to expect a hidden effect, and test a different control or target instead.{% endif %} Use this as evidence before repeating the same action or target.
 {% endif %}
 {% elif diff and show_diff %}
 

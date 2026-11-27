@@ -11,7 +11,7 @@ from tycho.agent import agent as A
 from tycho.prompts.render import render_prompt
 
 
-def _render(mode: str) -> str:
+def _render(mode: str, **switches) -> str:
     return render_prompt(
         "actor.system",
         colormap=A._COLORMAP,
@@ -21,6 +21,7 @@ def _render(mode: str) -> str:
         vision=True,
         lossless_cells=False,
         meta_reflect=False,
+        **switches,
     )
 
 
@@ -118,6 +119,7 @@ def _check_common() -> dict[str, bool]:
 
 def _check_single() -> dict[str, bool]:
     text = _render("single")
+    report_only = _render("single", auto_plan_record=False)
     return {
         "single_owns_model_and_notes": (
             "You own `world_model.py` and `notes/world_model.md`" in text
@@ -139,7 +141,23 @@ def _check_single() -> dict[str, bool]:
         ),
         "single_states_the_automatic_planner_search": (
             "the same feedback includes a bounded planner search from the current state" in text
-            and "run `python plan.py` yourself only for a different search (`bfs`, `subgoals`, or a custom `planner.py`)" in text
+            # The automatic search validates and records the plan it finds; plan.py is for a
+            # different search or a custom planner.
+            and ("That search is the generic one and does not use a custom `planner.py`. A plan it "
+                 "finds is replayed through `world_model.py` and, when the replay reaches "
+                 "`level_complete`, recorded in `notes/validated_plan.json`, which the "
+                 "plan-tracking hints in later turns follow; the feedback says whether a plan was "
+                 "recorded. Run `python plan.py` yourself only for a different search (`bfs`, "
+                 "`subgoals`) or a custom `planner.py`. Wait for that feedback before acting.") in text
+            and "does not validate or record a plan" not in text
+        ),
+        "single_states_a_report_only_search_when_recording_is_off": (
+            # TYCHO_AUTO_PLAN_RECORD=0: the search prints a result but records nothing.
+            "That search only reports its result: it does not validate or record a plan." in report_only
+            and ("Run `python plan.py` yourself to validate a plan and record it in "
+                 "`notes/validated_plan.json`, which the plan-tracking hints in later turns follow, "
+                 "or for a different search (`bfs`, `subgoals`, or a custom `planner.py`)") in report_only
+            and "only for a different search" not in report_only
         ),
         "single_blocks_same_batch_planner_action": (
             "Do not combine a planner call and `commit_actions` in the same tool batch" in text
@@ -197,8 +215,18 @@ def _check_scribe() -> dict[str, bool]:
         level=0,
         actor_writes_wm=False,
         wm_variant="none",
+        max_rounds=3,
     )
     return {
+        # The consolidation loop allows a fixed number of replies; the prompt states it and asks
+        # for the required note before any other update.
+        "scribe_states_the_reply_limit_and_asks_for_the_note_first": (
+            "This step gives you at most 3 replies and ends earlier when a reply contains no tool call" in text
+            and "the calls in your last reply are still executed, but you will not see their results" in text
+            and "First, in your first reply, write a concise carry-forward summary to notes/level_0_insights.md" in text
+            and text.index("notes/level_0_insights.md") < text.index("terminal evidence")
+            and text.index("This note is required") < text.index("After that, with the replies that remain")
+        ),
         "no_world_model_scribe_not_builder_owned": (
             "world_model.py is builder-owned" not in text
             and "world_model.py" not in text
@@ -227,16 +255,100 @@ def _check_builder_kickoff() -> dict[str, bool]:
     }
 
 
-def _check_builder_system() -> dict[str, bool]:
-    text = render_prompt(
+def _builder_system(**switches) -> str:
+    return render_prompt(
         "builder.system",
         colormap=A._COLORMAP,
         report_file="notes/builder_report.md",
         meta_reflect=False,
+        **switches,
     )
+
+
+def _check_builder_system() -> dict[str, bool]:
+    from tycho.agent.builder import _BUILDER_SYS, builder_system_prompt
+
+    text = _builder_system()
+    report_only = _builder_system(auto_plan_record=False)
     return {
         "builder_report_allows_no_action_when_planning_not_grounded": (
             "use none when the objective/route/off-screen state is not grounded enough to plan" in text
+        ),
+        "builder_knows_the_automatic_search_records_its_plan": (
+            ("the same feedback includes a bounded planner search from the current state. That "
+             "search is the generic one and does not use a custom `planner.py`. A plan it finds is "
+             "replayed through `world_model.py` and, when the replay reaches `level_complete`, "
+             "recorded in `notes/validated_plan.json`, which the actor's plan-tracking hints "
+             "follow; the feedback says whether a plan was recorded. Run `python plan.py` yourself "
+             "only for a different search (`bfs`, `subgoals`) or a custom `planner.py`. Iterate:") in text
+            and "does not validate or record a plan" not in text
+        ),
+        "builder_knows_a_report_only_search_when_recording_is_off": (
+            "That search only reports its result: it does not validate or record a plan." in report_only
+            and ("Run `python plan.py` yourself to validate a plan and record it in "
+                 "`notes/validated_plan.json`, which the actor's plan-tracking hints follow, or for "
+                 "a different search (`bfs`, `subgoals`, or a custom `planner.py`). Iterate:") in report_only
+            and "only for a different search" not in report_only
+        ),
+        "builder_prompt_follows_the_run_setting": (
+            builder_system_prompt(auto_plan_record=False) != _BUILDER_SYS
+            and "does not validate or record a plan" in builder_system_prompt(auto_plan_record=False)
+            and builder_system_prompt() == _BUILDER_SYS
+        ),
+        **_check_builder_render_contract(),
+    }
+
+
+# The render contract the actor-owner is given (wm_single.j2), sentence by sentence. The builder
+# gets the same contract; only the guard is named from its side ("the actor's").
+_RENDER_CONTRACT = (
+    "`render()` may claim only the cells the `State` determines and return `-1` elsewhere, for "
+    "example unseen terrain in a scrolling viewport.",
+    "Unclaimed cells are not checked by the verifier or {guard}; claimed cells must be exact, "
+    "and a render that claims no cell fails both.",
+    "When a visible display rule is uncertain, either infer one canonical rule from evidence or "
+    "leave the unresolved cells `-1`; do not encode multiple alternative grids.",
+)
+
+
+def _check_builder_render_contract() -> dict[str, bool]:
+    from tycho.agent.builder import builder_system_prompt
+    from tycho.agent.wm_signal import min_coverage
+
+    actor = _render("single")
+    pulled = builder_system_prompt()
+    fired = builder_system_prompt(harness_fires_builder=True)
+    coverage_rule = (
+        " In this run the harness checks the model after every executed action and asks you for "
+        "another repair while `render()` claims less than 75% of the cells over the graded "
+        "transitions or of an observed winning frame (prediction_coverage below 0.75), even when "
+        "every claimed cell matches."
+    )
+    return {
+        "builder_has_the_actor_render_contract": all(
+            sentence.format(guard="the `world_model` guard") in actor
+            and sentence.format(guard="the actor's `world_model` guard") in text
+            for sentence in _RENDER_CONTRACT for text in (pulled, fired)
+        ),
+        "builder_may_leave_cells_unclaimed": all(
+            "do not mark known HUD/state cells unknown" not in text
+            and "only for cells genuinely not determined" not in text
+            and "use `-1` only on genuinely unresolved cells" not in text
+            and "even when the rounding rule is non-obvious" not in text
+            and "with high coverage" not in text
+            and "project it back to the exact 64x64 grid" not in text
+            and ("hold its value in a field when it affects dynamics, planning, or terminal "
+                 "status, and paint it once you can state its pixel rule") in text
+            and ("paint it in render() once you can derive its pixel rule from the frames, and "
+                 "leave those cells `-1` until then") in text
+            and "`-1` unknown cells are not graded" in text
+            for text in (pulled, fired)
+        ),
+        "builder_coverage_rule_is_stated_only_where_it_exists": (
+            min_coverage() == 0.75
+            and coverage_rule in fired
+            and "prediction_coverage below" not in pulled
+            and fired.replace(coverage_rule, "") == pulled
         ),
     }
 
@@ -324,7 +436,9 @@ def _check_actor_user_level_start() -> dict[str, bool]:
         "world_model_level_start_mentions_reliable_model_and_init": (
             "notes/level_0_insights.md exists" in single_text
             and "reliable world model" in single_text
-            and "init_state() still holds" in single_text
+            # the real signature, so the check can be run as written
+            and "whether init_state(grid0, level) still holds for it" in single_text
+            and "init_state()" not in single_text
         ),
         "attempt_restart_names_current_level_without_claiming_game_start": (
             "fresh playable frame for the restarted attempt of level 7" in render_prompt(
@@ -357,6 +471,41 @@ def _check_actor_user_level_start() -> dict[str, bool]:
             in _actor_user_with_plan_hint()
         ),
     }
+
+
+# sha256 over the 128 actor system prompts (every combination of the prompt options below) as
+# they were before the three behaviour switches existed (JSON object, sorted keys, UTF-8).
+_EARLIER_ACTOR_PROMPTS_SHA256 = "417c40848c3840e17ca1f22b08b1717e8612eb00b405133ea604c4ce988144a8"
+
+
+def test_earlier_behaviour_switches_reproduce_the_earlier_actor_prompts() -> None:
+    """With TYCHO_TRIGGER_INTERRUPT_UNGUARDED=1, TYCHO_AUTO_PLAN_RECORD=0 and
+    TYCHO_COMMIT_PLAN_REFERENCE=0 the actor is told exactly what it was told before them.
+
+    The digest pins that. A deliberate prompt edit that is meant to apply under those settings
+    too changes it; update the digest in that case.
+    """
+    import hashlib
+    import json
+
+    rendered = {}
+    for variant in ("single", "orch", "trigger", "none"):
+        for loss in (False, True):
+            for grid in (False, True):
+                for meta in (False, True):
+                    for vis in (False, True):
+                        for diff in (False, True):
+                            key = (f"actor_sys|{variant}|loss={loss}|grid={grid}|meta={meta}"
+                                   f"|vis={vis}|diff={diff}")
+                            rendered[key] = render_prompt(
+                                "actor.system", colormap=A._COLORMAP, wm_variant=variant,
+                                show_grid=grid, show_diff=diff, vision=vis,
+                                lossless_cells=loss, meta_reflect=meta,
+                                trigger_interrupt_unguarded=True, auto_plan_record=False,
+                                commit_plan_reference=False)
+    blob = json.dumps(rendered, sort_keys=True, ensure_ascii=False).encode()
+    assert len(rendered) == 128
+    assert hashlib.sha256(blob).hexdigest() == _EARLIER_ACTOR_PROMPTS_SHA256
 
 
 def test_actor_prompt_contracts() -> None:

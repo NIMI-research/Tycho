@@ -76,6 +76,11 @@ MODES: dict[str, ModeSpec] = {
 }
 
 
+# World-model variants whose recorded plan the harness can follow frame by frame; "none" has no
+# world model and records no plan.
+PLAN_TRACKING_VARIANTS = frozenset({"single", "orch", "trigger"})
+
+
 def resolve_mode(mode: str) -> ModeSpec:
     """Look up a ModeSpec; reject unknown values instead of silently changing policy."""
     spec = MODES.get(mode)

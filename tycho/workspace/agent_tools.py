@@ -23,8 +23,8 @@ import re
 import time
 from pathlib import Path
 
-from tycho.config.settings import animation_numeric_text_enabled
-from tycho.workspace.sandbox import PythonSandbox
+from tycho.config.settings import animation_numeric_text_enabled, env_flag
+from tycho.workspace.sandbox import PythonSandbox, container_memory_limit_text
 
 
 def _clip_ends(s: str, cap: int) -> str:
@@ -66,8 +66,17 @@ def auto_plan_settings() -> dict[str, str]:
         "TYCHO_AUTO_PLAN_METHOD": os.environ.get("TYCHO_AUTO_PLAN_METHOD", "astar"),
         "TYCHO_AUTO_PLAN_MAX_NODES": os.environ.get("TYCHO_AUTO_PLAN_MAX_NODES", "50000"),
         "TYCHO_AUTO_PLAN_TIMEOUT_S": os.environ.get("TYCHO_AUTO_PLAN_TIMEOUT_S", "30"),
+        # Whether a plan that search finds is replayed and recorded in notes/validated_plan.json.
+        "TYCHO_AUTO_PLAN_RECORD": "1" if env_flag("TYCHO_AUTO_PLAN_RECORD", True) else "0",
     }
 
+
+# Stated in both run_python descriptions. The figure is the sandbox's own constant; only the
+# container runtimes enforce it.
+_RUN_PYTHON_MEMORY_NOTE = (
+    f"In the container sandbox a call is limited to {container_memory_limit_text()} of memory; "
+    "a process that exceeds it is killed without a traceback (exit status 137). "
+)
 
 # Conventional ARC-AGI-3 action semantics (docs.arcprize.org/actions). A HINT — some
 # games rebind actions, so the agent must verify by observing effects.
@@ -114,6 +123,15 @@ _CANON["take_action"] = "commit_actions"
 def canonical(name: str) -> str:
     return _CANON.get(name, name)
 
+
+# The commit_actions example. A mode without an executable world model does not offer the
+# world_model guard, so its example uses a guard it does offer.
+_COMMIT_EXAMPLE = (
+    '{"actions":[{"action":"ACTION4"},{"action":"ACTION4"}],"guard":{"type":"world_model"}}'
+)
+_COMMIT_EXAMPLE_NO_MODEL = (
+    '{"actions":[{"action":"ACTION4"},{"action":"ACTION4"}],"guard":{"type":"none"}}'
+)
 
 _DESCRIPTIONS = {
     "ls": "List a directory in the workspace (default '.').",
@@ -163,7 +181,8 @@ _DESCRIPTIONS = {
                   "and import them in later calls. cwd is the workspace root, so `import helper` and "
                   "`import world_model` work normally. Default timeout is 15s. For a bounded planner "
                   "or exhaustive analysis, optionally pass `timeout_s` up to 300; prefer the default "
-                  "for ordinary inspection. Pass the Python source as `code`.",
+                  "for ordinary inspection. " + _RUN_PYTHON_MEMORY_NOTE
+                  + "Pass the Python source as `code`.",
     "set_verbosity": "Control how much frame detail the harness inlines each turn, to manage "
                      "your context budget — you decide based on the game. grid: 'on' inlines the "
                      "full grid text every turn; 'off' does not. diff: 'on' inlines the exact "
@@ -195,9 +214,47 @@ _DESCRIPTIONS = {
                       "classified as eventful. Every executed item is a scored environment action. "
                       "RESET must be committed alone. Other tool calls in the same reply run "
                       "BEFORE the committed actions, so a call that reads the resulting state "
-                      "belongs in a later reply. Example: {\"actions\":[{\"action\":\"ACTION4\"},"
-                      "{\"action\":\"ACTION4\"}],\"guard\":{\"type\":\"world_model\"}}.",
+                      "belongs in a later reply. Example: " + _COMMIT_EXAMPLE + ".",
 }
+
+# Appended to "none executes open-loop." when the harness itself fires the world-model builder
+# (trigger policy). A failed model check ends a queued sequence only under the world_model guard;
+# under the other guards the sequence runs on and the builder runs once after it.
+_COMMIT_OPEN_LOOP_SENTENCE = "none executes open-loop."
+_COMMIT_BUILDER_TRIGGER_NOTE = (
+    " In this mode the harness also checks the builder's world model after every executed "
+    "action. Under none or sparse a failed check does not interrupt the sequence: the builder "
+    "runs once after it, and the sequence result names the action after which the check failed. "
+    "Under world_model a failed check ends the sequence even when the guard's own comparison "
+    "passed (stop=trigger_world_model_mismatch); commit the remaining actions again if they "
+    "still apply."
+)
+# The two shorthand forms of a commitment (TYCHO_COMMIT_PLAN_REFERENCE). Each sentence is added
+# to the description only where the schema offers the field.
+_COMMIT_ITEM_SENTENCE = "Each item has action and, for ACTION6, integer row and col (0-63)."
+_COMMIT_REPEAT_NOTE = (
+    " An item may also carry repeat (1-{maximum}) to execute its action that many times; each "
+    "repetition is scored and guarded as a separate action, and repeat cannot be combined with "
+    "expect."
+)
+_COMMIT_SCORED_SENTENCE = "Every executed item is a scored environment action."
+_COMMIT_PLAN_NOTE = (
+    "Instead of actions you may pass plan, which commits the remaining actions of the validated "
+    "plan recorded in notes/validated_plan.json from its current position (all of them, or the "
+    "next N with {\"count\":N}) under guard world_model or none, e.g. "
+    "{\"plan\":{},\"guard\":{\"type\":\"world_model\"}}; give exactly one of actions and plan and "
+    "leave the other out or null. The call is rejected and nothing is executed unless that plan "
+    "is still current: world_model.py unchanged since it was validated, and the actions "
+    "executed and frames observed since its start matching it. "
+)
+# The earlier behaviour (TYCHO_TRIGGER_INTERRUPT_UNGUARDED): the failed check ends the sequence
+# under every guard.
+_COMMIT_BUILDER_TRIGGER_NOTE_INTERRUPT = (
+    " In this mode the harness also checks the builder's world model after every executed "
+    "action: when that check fails, the builder runs and the rest of the sequence is not "
+    "executed under any guard, none included (stop=trigger_world_model_mismatch); commit the "
+    "remaining actions again if they still apply."
+)
 
 _RUN_PYTHON_NO_WM_DESCRIPTION = (
     "Run Python in the workspace and return its stdout. PRE-LOADED for you: `grid` "
@@ -226,7 +283,8 @@ _RUN_PYTHON_NO_WM_DESCRIPTION = (
     "variables/functions do not persist, but workspace files do. You may create reusable Python "
     "analysis helper modules with write_file and import them in later calls. "
     "Default timeout is 15s. For bounded analysis, optionally pass `timeout_s` up to 300; "
-    "prefer the default for ordinary inspection. Pass the Python source as `code`."
+    "prefer the default for ordinary inspection. " + _RUN_PYTHON_MEMORY_NOTE
+    + "Pass the Python source as `code`."
 )
 
 _SCHEMAS = {
@@ -294,12 +352,22 @@ _ORDER = ["ls", "read_file", "write_file", "edit_file", "run_python", "set_verbo
 def tool_specs(flavor: str = "generic", include_builder: bool = False,
                include_edit_func: bool = False, world_model_enabled: bool = True,
                include_actions: bool = True,
-               include_set_verbosity: bool = True) -> list[dict]:
+               include_set_verbosity: bool = True,
+               harness_fires_builder: bool = False,
+               trigger_interrupt_unguarded: bool = False,
+               commit_repeat_max: int = 0,
+               commit_plan: bool = False) -> list[dict]:
     """Build a model-flavored tool surface.
 
     ``include_builder`` adds the actor-only builder handoff, ``include_edit_func`` adds the
     function-granular Python editor, and ``include_set_verbosity`` controls the actor's persistent
     frame-display setting. Builders use the editor but omit verbosity and environment actions.
+    ``harness_fires_builder`` states in the ``commit_actions`` description what a failed automatic
+    model check does to a queued sequence (trigger policy); ``trigger_interrupt_unguarded`` selects
+    the wording of the earlier behaviour, in which it ends the sequence under every guard.
+    ``commit_repeat_max`` (0 = not offered) adds the per-action ``repeat`` count to
+    ``commit_actions``; ``commit_plan`` adds the top-level ``plan`` reference to the recorded
+    validated plan and makes ``actions`` optional, since exactly one of the two is given.
     """
     names = _FLAVOR_NAMES.get(flavor, _FLAVOR_NAMES["generic"])
     order = [c for c in _ORDER if include_actions or c != "commit_actions"]
@@ -323,7 +391,34 @@ def tool_specs(flavor: str = "generic", include_builder: bool = False,
                 "Moore-machine prediction; ",
                 "",
             )
+        if c == "commit_actions" and harness_fires_builder:
+            trigger_note = (
+                _COMMIT_BUILDER_TRIGGER_NOTE_INTERRUPT if trigger_interrupt_unguarded
+                else _COMMIT_BUILDER_TRIGGER_NOTE)
+            desc = desc.replace(
+                _COMMIT_OPEN_LOOP_SENTENCE, _COMMIT_OPEN_LOOP_SENTENCE + trigger_note)
         schema = copy.deepcopy(_SCHEMAS[c])
+        if c == "commit_actions" and commit_repeat_max > 0:
+            schema["properties"]["actions"]["items"]["properties"]["repeat"] = {
+                "type": "integer", "minimum": 1, "maximum": int(commit_repeat_max)}
+            desc = desc.replace(
+                _COMMIT_ITEM_SENTENCE,
+                _COMMIT_ITEM_SENTENCE
+                + _COMMIT_REPEAT_NOTE.format(maximum=int(commit_repeat_max)),
+            )
+        if c == "commit_actions" and commit_plan:
+            properties = schema["properties"]
+            schema["properties"] = {
+                "actions": properties["actions"],
+                "plan": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer", "minimum": 1}},
+                },
+                "guard": properties["guard"],
+            }
+            # Exactly one of actions and plan is given; validation enforces it.
+            schema["required"] = ["guard"]
+            desc = desc.replace(_COMMIT_SCORED_SENTENCE, _COMMIT_PLAN_NOTE + _COMMIT_SCORED_SENTENCE)
         if c == "commit_actions":
             guard_types = schema["properties"]["guard"]["properties"]["type"]["enum"]
             if not world_model_enabled:
@@ -332,7 +427,7 @@ def tool_specs(flavor: str = "generic", include_builder: bool = False,
                     "world_model compares each observed result with the current executable "
                     "Moore-machine prediction; ",
                     "",
-                )
+                ).replace(_COMMIT_EXAMPLE, _COMMIT_EXAMPLE_NO_MODEL)
         if not animation_numeric_text_enabled():
             desc = _without_animation_numeric_text(desc)
         out.append({"name": names[c], "description": desc, "schema": schema})
@@ -393,17 +488,28 @@ class ToolExecutor:
         if c == "read_file":
             return self.ws.read_file(args["path"])
         if c == "write_file":
+            # A call without `content` used to write an empty file over the existing one.
+            if args.get("content") is None:
+                return self._missing_argument(
+                    name, "content", "pass an empty string to write an empty file")
             before_ast = self._wm_ast(args["path"])
-            out = self.ws.write_file(args["path"], args.get("content", ""))
+            out = self.ws.write_file(args["path"], args["content"])
             return out + self._wm_feedback(args["path"], before_ast)
         if c == "edit_file":
+            # A call without `new` used to count as new="" and delete the matched text.
+            if args.get("new") is None:
+                return self._missing_argument(
+                    name, "new", "pass an empty string to delete the matched text")
             before_ast = self._wm_ast(args["path"])
-            out = self.ws.edit_file(args["path"], args.get("old", ""), args.get("new", ""))
+            out = self.ws.edit_file(args["path"], args.get("old", ""), args["new"])
             # only auto-verify on a SUCCESSFUL edit (the helper returns "(edit failed…")
             return out + (self._wm_feedback(args["path"], before_ast) if out.startswith("edited") else "")
         if c == "edit_function":
+            if args.get("code") is None:
+                return self._missing_argument(
+                    name, "code", "pass the full new definition of the function")
             before_ast = self._wm_ast(args["path"])
-            out = self.ws.edit_function(args["path"], args.get("name", ""), args.get("code", ""))
+            out = self.ws.edit_function(args["path"], args.get("name", ""), args["code"])
             # auto-verify only on a SUCCESSFUL splice/append (failures start with "(edit_function:")
             return out + (self._wm_feedback(args["path"], before_ast) if out.startswith("edit_function:") and
                           ("replaced" in out or "APPENDED" in out) else "")
@@ -416,6 +522,12 @@ class ToolExecutor:
             out = self._run_python(args.get("code", ""), timeout=timeout)
             return out + self._seed_model_plan_note(out) + self._wm_feedback_after_run(before_model)
         return f"(unknown tool '{name}')"
+
+    @staticmethod
+    def _missing_argument(tool: str, argument: str, hint: str) -> str:
+        """Rejection for an edit call that omits a required argument. Nothing is written."""
+        return (f"({tool}: required argument `{argument}` is missing; nothing was changed. "
+                f"Call it again with `{argument}` ({hint}).)")
 
     def _portable_output(self, value: str) -> str:
         text = value or ""
@@ -593,8 +705,20 @@ class ToolExecutor:
         err = _clip_ends(result.stderr or "", 4000)
         text = out + (f"\n[stderr]\n{err}" if err.strip() else "")
         if text:
+            if self._killed(result.returncode):
+                # Partial output must not read as a finished run: say how the process ended.
+                text += ("" if text.endswith("\n") else "\n") + (
+                    f"(the process exited with status {result.returncode} — it was probably "
+                    "killed, e.g. for exceeding the memory limit; the output above is what it "
+                    "printed before that)")
             return text
         if result.returncode:
             return (f"(no output; the process exited with status {result.returncode} — it was "
                     "probably killed, e.g. for exceeding the memory limit)")
         return "(no output)"
+
+    @staticmethod
+    def _killed(returncode: int) -> bool:
+        """True for an exit status that reports termination by a signal: negative (a directly
+        started process) or 128 + signal number (as passed on by a container, e.g. 137)."""
+        return returncode < 0 or returncode > 128

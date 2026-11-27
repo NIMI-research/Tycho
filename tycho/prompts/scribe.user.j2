@@ -1,20 +1,24 @@
 {#- Boundary consolidation prompt — fires on LEVEL_COMPLETE before the conversation is reset for
-    the next level. Context: level, actor_writes_wm. -#}
+    the next level. Context: level, actor_writes_wm, wm_variant, max_rounds (the number of model
+    replies the consolidation loop allows; stated here so the order of work can respect it). -#}
 You just COMPLETED level {{ level }}. This is a post-level consolidation step before the next level begins. Do not take an action.
 
-Use the terminal evidence from the completed level:
+This step gives you at most {{ max_rounds }} replies and ends earlier when a reply contains no tool call. A reply may contain several tool calls; the calls in your last reply are still executed, but you will not see their results. Work in this order.
+
+First, in your first reply, write a concise carry-forward summary to notes/level_{{ level }}_insights.md: what the level showed about the goal, mechanics, rendered state, strategy, and likely next-level variation. This note is required. Solver or simulator code written inside Python tool calls is lost when the conversation is cleared; workspace files persist. If such code will help on later levels, save it as a file and name that file in the level insights.
+
+After that, with the replies that remain, use the terminal evidence from the completed level:
 - pre-win playable frame: level_{{ level }}/turn_*.txt (the last turn file in that directory)
 - observed winning terminal: level_{{ level }}/terminal.txt and level_{{ level }}/terminal.json
 - winning action: in level_{{ level }}/terminal.json or level_{{ level }}/solved.json
 
-Compare the pre-win frame, the winning action, and the observed terminal frame. Distill what this says about the goal, mechanics, rendered state, strategy, and likely next-level variation.
-
-Always write a concise carry-forward summary to notes/level_{{ level }}_insights.md. Solver or simulator code written inside Python tool calls is lost when the conversation is cleared; workspace files persist. If such code will help on later levels, save it as a file and name that file in the level insights.
+Compare the pre-win frame, the winning action, and the observed terminal frame, and add to the insights note whatever that changes.
 {% if actor_writes_wm %}
 Also update notes/world_model.md with any model-relevant insight. If the terminal evidence changes your executable model, update world_model.py and use the verifier feedback to check the goal/render bridge.
 {% elif wm_variant|default("") == "none" %}
 Keep the summary self-contained for future direct reasoning.
 {% else %}
-Also update notes/world_model.md with any model-relevant insight for the world-model builder. world_model.py is builder-owned in this mode.
+Also update notes/world_model.md with any model-relevant insight for the world-model builder. world_model.py is builder-owned in this mode.{% if wm_variant|default("") == "orch" %} `invoke_builder` is not available in this step.{% endif %}
+
 {% endif %}
 Then reply 'done'.

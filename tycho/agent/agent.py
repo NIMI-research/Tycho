@@ -60,7 +60,12 @@ from tycho.harness.frame_stack import (  # engine frame-stack rule (single sourc
     terminal_frame,
 )
 from tycho.workspace import optional_channels
-from tycho.workspace.workspace import GameWorkspace, SEED_MODEL_NOTE, grid_text
+from tycho.workspace.workspace import (
+    GameWorkspace,
+    SEED_MODEL_NOTE,
+    SEED_MODEL_NOTE_BUILDER,
+    grid_text,
+)
 from tycho.workspace.agent_tools import tool_specs, ToolExecutor, ACTION_HINT, canonical
 from tycho.serving.llm_client import (
     LLMConfig,
@@ -74,16 +79,23 @@ from tycho.serving.pricing import PRICE_SCHEDULE, price_for, reply_usage, usage_
 from tycho.agent.colors import COLORMAP as _COLORMAP  # shared with the builder (single source)
 
 from tycho.agent.action_commit import (
+    MAX_ACTION_REPEAT,
+    committed_sequence_echo,
     compact_grid_delta,
     evaluate_sparse_prediction,
     evaluate_world_model_prediction,
+    frames_differing_from,
     game_over_sequence_result_text,
     macro_result_text,
+    plan_reference_rejection,
     previous_level_commit_note,
     validate_commit_request,
     world_model_compile_source,
 )
-from tycho.agent.modes import resolve_mode  # orchestration MODES table (single source of truth)
+from tycho.agent.modes import (  # orchestration MODES table (single source of truth)
+    PLAN_TRACKING_VARIANTS,
+    resolve_mode,
+)
 from tycho.agent.events import Event, AgentSpec, AgentKind, on_events, on_agent_done  # event-driven agent graph
 from tycho.agent.context_config import resolve_context_config  # caching/history config (single source)
 from tycho.agent.vision import vision_profile  # per-model render scale + image-fidelity facts (single source)
@@ -246,7 +258,15 @@ class TychoAgent(Agent):
         # here (not in Settings) because it's the agent's interpretation of effort, not a parse.
         self.effort = "" if _eff.lower() in ("", "off", "none", "0") else _eff
         self.max_tool_steps = self.settings.max_tool_steps
-        self._noop_tally: dict = {}   # (level, action) -> consecutive-or-not count of no-visible-change outcomes
+        # (level, action[, row, col]) -> no-visible-change results since that control last changed
+        # the grid; a click is counted per target cell (see _noop_key)
+        self._noop_tally: dict = {}
+        self.level_summary_max_rounds = self.settings.level_summary_max_rounds
+        # Trigger policy: whether a failed automatic model check also ends a sequence committed
+        # without a world-model guard (the earlier behaviour) instead of deferring the builder.
+        self.trigger_interrupt_unguarded = self.settings.trigger_interrupt_unguarded
+        # commit_actions shorthand: a per-action repeat count and a reference to the recorded plan.
+        self.commit_plan_reference = self.settings.commit_plan_reference
         self.max_calls = self.settings.max_calls
         self.max_inference_cost_per_game = self.settings.max_inference_cost_per_game
         self.max_inference_cost_per_level = self.settings.max_inference_cost_per_level
@@ -340,7 +360,18 @@ class TychoAgent(Agent):
         actor_edit_func = self._edit_func and wm_prompt_enabled
         self._tools_spec = tools or tool_specs(flavor, include_builder=self._orchestrator,
                                                include_edit_func=actor_edit_func,
-                                               world_model_enabled=wm_prompt_enabled)
+                                               world_model_enabled=wm_prompt_enabled,
+                                               harness_fires_builder=(
+                                                   self._mode_spec.harness_fires_builder
+                                               ),
+                                               trigger_interrupt_unguarded=(
+                                                   self.trigger_interrupt_unguarded
+                                               ),
+                                               commit_repeat_max=(
+                                                   MAX_ACTION_REPEAT
+                                                   if self.commit_plan_reference else 0
+                                               ),
+                                               commit_plan=self._plan_reference_offered())
         # PER-MODEL vision profile (single source of truth, vision.py): render scale + whether THIS
         # model's encoder sees the image losslessly per cell. Drives BOTH the PNG render scale and
         # the perception sentence — decoupled (lossless ⊥ text-inlined). lossless_cells is asserted
@@ -352,6 +383,9 @@ class TychoAgent(Agent):
             vision=self.vision, show_grid=self.show_grid, show_diff=self.show_diff,
             lossless_cells=_img_lossless,
             meta_reflect=self.settings.meta_reflect,
+            trigger_interrupt_unguarded=self.trigger_interrupt_unguarded,
+            auto_plan_record=self.settings.auto_plan_record,
+            commit_plan_reference=self.commit_plan_reference,
             # Only name edit_function where the actor is actually offered it.
             edit_func=actor_edit_func)
         self.animation_summary_enabled = self.settings.animation_summary and self.vision
@@ -440,7 +474,7 @@ class TychoAgent(Agent):
         # A builder OBJECT is constructed whether the actor PULLS it (orchestrator) or the HARNESS
         # fires it (trigger / a declared-graph builder) — all need the same subagent.
         if self._mode_spec.needs_builder or self._graph_has_builder:
-            from tycho.agent.builder import WorldModelBuilder
+            from tycho.agent.builder import WorldModelBuilder, builder_system_prompt
             # builder shares the workspace/executor; its own lean conversation. Its tool set
             # excludes invoke_builder + commit_actions (it neither recurses nor acts).
             self.builder = WorldModelBuilder(
@@ -448,7 +482,12 @@ class TychoAgent(Agent):
                                                 include_edit_func=True,
                                                 include_actions=False,
                                                 include_set_verbosity=False),
-                effort=self.effort, max_tokens=self.max_tokens)
+                effort=self.effort, max_tokens=self.max_tokens,
+                system_prompt=builder_system_prompt(
+                    auto_plan_record=self.settings.auto_plan_record,
+                    # The automatic model check exists only where the harness fires the builder.
+                    harness_fires_builder=(
+                        self._mode_spec.harness_fires_builder or self._graph_has_builder)))
         # trigger mode: the harness-side scheduler that fires the builder on (action committed ∧
         # world model mispredicts), rate-limited. None in single/orchestrator (additive — those
         # modes never consult it).
@@ -488,7 +527,7 @@ class TychoAgent(Agent):
         if self._log_io:
             from tycho.serving.llm_client import start_recording, set_system_prompt
             start_recording()
-            set_system_prompt(self._sys)       # capture the system prompt in call records
+            set_system_prompt(self._sys)       # retained call; records carry the prompt per call
 
     # ---- resume support (see tycho/harness/resume.py) ----
     # We snapshot ONLY mutable per-game state; the prompt (_sys), config, tool specs, executor and
@@ -703,20 +742,15 @@ class TychoAgent(Agent):
         self.exec.cur_grid = [list(map(int, row)) for row in grid]  # back-compat; unused since zoom removed
         self.exec.available = game_avail  # world-model auto-feedback expands only frame-declared game actions
 
-        # Trigger mode remains an operator-selected guard around every primitive result. If the
-        # executable model now fails its observed transition, repair it before any queued suffix.
+        # Trigger mode checks the executable model after every primitive result. A failed check
+        # runs the builder before the actor's next decision; whether it also ends a queued
+        # sequence depends on that sequence's guard (see _trigger_model_check).
         trigger_fire = False
         had_game_over_event = bool(getattr(self, "_pending_game_over_event", None))
         if self.dispatcher is not None and had_game_over_event and self.calls < self.max_calls:
             self._stop_pending_commit("game_over_reset")
         elif self.dispatcher is not None and self.turn_in_level > 0:
-            if self.calls < self.max_calls:
-                trigger_fire = self.dispatcher.should_fire(self.level, self.exec)
-                # Countable per-turn record of the probe, including the no-verdict statuses that
-                # deliberately do not fire the builder.
-                self._turn_wm_probe = self.dispatcher.last_signal
-            if trigger_fire:
-                self._stop_pending_commit("trigger_world_model_mismatch")
+            trigger_fire = self._trigger_model_check(avail)
 
         # Structural availability can change after an action. Never submit a now-unavailable queued
         # control, even under guard=none.
@@ -843,6 +877,68 @@ class TychoAgent(Agent):
             self._dispatch(Event.LEVEL_START, {"level": self.level, "at_level_start": True})
         choice, trace = self._run_until_commit(available_actions)
         return self._finalize_choice(choice, trace=trace, token_stats_before=_token_stats_before)
+
+    def _pending_commit_continues(self, avail) -> bool:
+        """True when the queued sequence will emit its next action on this frame."""
+        pending = getattr(self, "_pending_commit", None)
+        if not pending or not self._has_pending_commit_actions():
+            return False
+        return pending["actions"][pending["next_index"]]["action"] in set(avail)
+
+    def _trigger_check_defers(self, commit: dict | None) -> bool:
+        """Whether a failed model check leaves this sequence running and the builder for later.
+
+        Only the `world_model` guard asks the model about every step, so only there does a
+        failed check end the sequence. A sequence committed under `none` or `sparse` never
+        relied on the model: it runs to its own end or stop.
+        TYCHO_TRIGGER_INTERRUPT_UNGUARDED restores the earlier stop under every guard.
+        """
+        if getattr(self, "trigger_interrupt_unguarded", False) or not commit:
+            return False
+        return commit.get("guard") != "world_model"
+
+    def _trigger_model_check(self, avail) -> bool:
+        """Trigger policy: check the model after an executed action. True = run the builder now.
+
+        A failure found while a sequence without a world-model guard still has actions queued is
+        recorded on that sequence (`trigger_check`) instead: the sequence continues, no further
+        check is run for it (one sandbox process saved per action; a transition the model gets
+        wrong stays wrong until the model is edited), and the builder runs once when the sequence
+        has ended, on the evidence as of then. A level completion or GAME_OVER inside the
+        sequence discards the sequence, and the level-start or reset rule fires the builder
+        instead.
+        """
+        pending = getattr(self, "_pending_commit", None)
+        defers = self._trigger_check_defers(pending)
+        continues = self._pending_commit_continues(avail)
+        recorded = (pending or {}).get("trigger_check")
+        if recorded and defers and continues:
+            self._turn_wm_probe = self.dispatcher.note_probe_not_run()
+            return False
+        fire = False
+        if self.calls < self.max_calls:
+            fire = self.dispatcher.should_fire(self.level, self.exec)
+            # Countable per-turn record of the probe, including the no-verdict statuses that
+            # deliberately do not fire the builder.
+            self._turn_wm_probe = self.dispatcher.last_signal
+        if fire and defers and continues:
+            pending["trigger_check"] = {
+                "failed_after_action": len(pending.get("observations") or []),
+                **self.dispatcher.failure_record(),
+            }
+            self._turn_wm_probe = {
+                **self.dispatcher.last_signal, "builder": "deferred_to_sequence_end"}
+            return False
+        if not fire and recorded and not continues and self.calls < self.max_calls:
+            # The sequence has ended and this turn's probe gave no failing verdict (a timeout,
+            # say). The failure recorded while the sequence ran still gets its one builder run.
+            self.dispatcher.restore_failure(recorded)
+            self._turn_wm_probe = {
+                **(self._turn_wm_probe or {}), "builder": "run_for_recorded_failure"}
+            fire = True
+        if fire and not defers:
+            self._stop_pending_commit("trigger_world_model_mismatch")
+        return fire
 
     def _finalize_choice(self, choice: ActionChoice, *, trace: list,
                          token_stats_before: dict) -> ActionChoice:
@@ -1056,11 +1152,14 @@ class TychoAgent(Agent):
                 level=self.level,
                 actor_writes_wm=self._mode_spec.actor_writes_wm,
                 wm_variant=self._mode_spec.wm_variant,
+                # The prompt states the limit the loop below enforces.
+                max_rounds=self.level_summary_max_rounds,
             ),
         })
 
-        # Let the actor make a couple of workspace edits, then continue.
-        for _ in range(3):
+        # Let the actor make a couple of workspace edits, then continue. The number of
+        # replies is TYCHO_LEVEL_SUMMARY_MAX_ROUNDS and is stated in the prompt.
+        for _ in range(self.level_summary_max_rounds):
             if self.calls >= self.max_calls:
                 break
             try:
@@ -1087,6 +1186,13 @@ class TychoAgent(Agent):
             for c in calls:
                 if canonical(c["name"]) == "commit_actions":
                     out = "(skip — environment actions are unavailable during level consolidation)"
+                elif canonical(c["name"]) == "invoke_builder":
+                    # The consolidation call keeps the actor's tool list (the tools lead the
+                    # cached prompt prefix), so the builder handoff is still listed. It never
+                    # ran here; say that instead of "unknown tool".
+                    out = ("(invoke_builder is unavailable during level consolidation; the "
+                           "builder was not run. Write model-relevant insight to "
+                           "notes/world_model.md and invoke the builder on the next level.)")
                 elif self._is_builder_owned_world_model_edit(c):
                     out = self._world_model_edit_block_message(summary=True)
                 else:
@@ -2555,6 +2661,9 @@ class TychoAgent(Agent):
                     "category": decision.category,
                     "original_frame_count": decision.original_frame_count,
                     "unique_frame_count": decision.unique_frame_count,
+                    # A step can end on the grid it started from after showing other frames;
+                    # the sequence result must not call that a no-op.
+                    "frames_differing_from_final": frames_differing_from(frames, endpoint),
                 }
             except Exception as exc:  # noqa: BLE001 - auxiliary diagnostics do not hide the frame
                 animation = {"error": f"{type(exc).__name__}: {exc}"}
@@ -2614,8 +2723,7 @@ class TychoAgent(Agent):
                 commit["model_note"] = (
                     SEED_MODEL_NOTE
                     if getattr(getattr(self, "_mode_spec", None), "actor_writes_wm", True)
-                    else "world_model.py is still the unedited seed template; the builder has "
-                         "not written a model yet."
+                    else SEED_MODEL_NOTE_BUILDER
                 )
 
     def _world_model_is_seed(self) -> bool:
@@ -2671,6 +2779,10 @@ class TychoAgent(Agent):
             available=[a.name for a in available_actions],
             last_control=getattr(self, "_last_committed_control", None),
             world_model_enabled=self._mode_spec.wm_variant != "none",
+            extensions_enabled=bool(getattr(self, "commit_plan_reference", False)),
+            resolve_plan=(
+                self._resolve_plan_reference if self._plan_reference_offered() else None
+            ),
         )
         if error:
             return None, None, error
@@ -2702,6 +2814,8 @@ class TychoAgent(Agent):
                 commit["world_model_sha256"] = hashlib.sha256(model_path.read_bytes()).hexdigest()
         self._pending_commit = commit
         choice = self._emit_pending_choice()
+        # The trace records the primitives that will be executed, whatever shorthand the call
+        # used, so replay, export and analysis read one shape. The shorthand is kept beside them.
         trace_args = {
             "actions": copy.deepcopy(commit["actions"]),
             "guard": {
@@ -2710,7 +2824,58 @@ class TychoAgent(Agent):
             },
             "commit_id": commit_id,
         }
+        if commit.get("plan_reference"):
+            trace_args["plan_reference"] = copy.deepcopy(commit["plan_reference"])
+        if commit.get("repeat_expanded"):
+            trace_args["requested_actions"] = copy.deepcopy(args.get("actions"))
         return choice, trace_args, ""
+
+    def _plan_reference_offered(self) -> bool:
+        """Whether commit_actions accepts `plan` here: the switch is on and this policy records a
+        plan whose position the harness can follow."""
+        return bool(getattr(self, "commit_plan_reference", False)) and (
+            getattr(self._mode_spec, "wm_variant", "none") in PLAN_TRACKING_VARIANTS
+        )
+
+    def _resolve_plan_reference(self, count: int | None) -> tuple[list | None, dict | None, str]:
+        """The next `count` actions of the recorded plan (all remaining for None).
+
+        Valid only while the plan is current by the rules the per-turn plan hint applies
+        (GameWorkspace.validated_plan_position): same level, model unchanged since validation,
+        executed actions are the plan's prefix, observed frame is the predicted one. Otherwise an
+        error for the actor is returned and nothing is committed.
+        """
+        position = self.ws.validated_plan_position(
+            getattr(self.ws, "prev_grid", None), level=self.level, turn=self.turn_in_level)
+        if position.get("status") != "current":
+            return None, None, plan_reference_rejection(
+                position,
+                actor_can_replan=bool(getattr(self._mode_spec, "actor_writes_wm", True)),
+            )
+        offset = int(position["offset"])
+        remaining = position["actions"][offset:]
+        if count is not None:
+            remaining = remaining[:count]
+        actions = []
+        for planned in remaining:
+            item = {"action": str(planned.get("action", "")).upper()}
+            if item["action"] == "ACTION6":
+                try:
+                    item.update(row=int(planned["row"]), col=int(planned["col"]))
+                except (KeyError, TypeError, ValueError):
+                    return None, None, (
+                        "Invalid commit_actions: plan cannot be committed: the recorded plan has "
+                        "an ACTION6 without usable row and col. Commit explicit actions. No "
+                        "action was committed."
+                    )
+            actions.append(item)
+        return actions, {
+            "source": "notes/validated_plan.json",
+            "start_index": offset,
+            "count": len(actions),
+            "requested_count": count,
+            "plan_length": int(position["plan_length"]),
+        }, ""
 
     def _append_soft_action_reminder(
         self,
@@ -2968,7 +3133,8 @@ class TychoAgent(Agent):
                                          "tool feedback below, then call commit_actions again."
                                          if defer_action else
                                          "Action sequence committed. Its aggregate result is shown "
-                                         "after completion or guard interruption.")
+                                         "after completion or guard interruption."
+                                         + self._committed_sequence_echo())
                                     )})
                 elif cn == "set_verbosity":
                     # agent-steered context control: it picks full/diff/none for the frame text
@@ -3024,6 +3190,11 @@ class TychoAgent(Agent):
                 self._discard_pending_commit()
                 trace.append({"tool": "commit_actions", "args": act_call["input"], "deferred": True})
         self._raise_without_model_action(trace, interface="commit_actions")
+
+    def _committed_sequence_echo(self) -> str:
+        """For a plan reference or repeat counts: what the call was expanded to (else "")."""
+        echo = committed_sequence_echo(getattr(self, "_pending_commit", None) or {})
+        return f" {echo}" if echo else ""
 
     def _pre_commit_sibling_label(self) -> str:
         """Prefix for a tool result produced in the same reply as an accepted commit_actions."""
@@ -3245,13 +3416,25 @@ class TychoAgent(Agent):
         if diff and not no_op and getattr(self, "diff_mode", "on") == "summary":
             prompt_diff = diff.splitlines()[0]
         no_op_repeats = 0
-        if no_op and getattr(self, "_last_action", None):
+        no_op_subject = None
+        if diff and getattr(self, "_last_action", None):
             tally = getattr(self, "_noop_tally", None)
             if tally is None:
                 tally = self._noop_tally = {}
-            key = (self.level, str(self._last_action))
-            tally[key] = tally.get(key, 0) + 1
-            no_op_repeats = tally[key]
+            # A control that visibly changed the grid is not inert: forget its count. That holds
+            # for every step of a sequence that just completed, not only its last one.
+            for obs in completed_observations:
+                if (obs.get("delta") or {}).get("changed"):
+                    tally.pop(self._noop_key(obs.get("action"), obs.get("row"), obs.get("col")), None)
+            key = self._noop_key(
+                self._last_action, getattr(self, "_last_row", None), getattr(self, "_last_col", None))
+            if no_op:
+                tally[key] = tally.get(key, 0) + 1
+                no_op_repeats = tally[key]
+                no_op_subject = (
+                    f"{key[1]} at (row={key[2]}, col={key[3]})" if len(key) == 4 else key[1])
+            else:
+                tally.pop(key, None)
         plan_hint = None
         if self._mode_spec.wm_variant != "none":
             plan_hint = self.ws.validated_plan_hint(
@@ -3259,6 +3442,8 @@ class TychoAgent(Agent):
                 level=self.level,
                 turn=self.turn_in_level,
                 available=avail,
+                # Builder-owned modes: the actor neither edits the model nor runs the planner.
+                actor_can_replan=bool(getattr(self._mode_spec, "actor_writes_wm", True)),
             )
         # Assemble from actor.frame.j2 — the grid/diff/no-op/vision conditionals are {% if %} blocks
         # in the template now (were inline string-building here). turn-0 intro is handled in-template.
@@ -3266,19 +3451,28 @@ class TychoAgent(Agent):
             "actor.user", header=header, level=self.level, turn_in_level=self.turn_in_level,
             frame_boundary=frame_boundary, ld=ld, grid_text=gt,
             wm_variant=self._mode_spec.wm_variant,
+            # Also in the builder-owned policies: there the template says that the builder has
+            # not written a model yet instead of assuming a derived one.
             wm_is_seed=(
                 frame_boundary == "level_start"
-                and bool(getattr(self._mode_spec, "actor_writes_wm", False))
+                and self._mode_spec.wm_variant != "none"
                 and self._world_model_is_seed()
             ),
             show_grid=self.show_grid, show_diff=self.show_diff,
             image_attached=image_attached,
             png_saved=(self.ws.dir / ld / f"turn_{self.turn_in_level:03d}.png").is_file(),
             diff=prompt_diff, no_op=no_op, last_action=getattr(self, "_last_action", None),
-            no_op_repeats=no_op_repeats,
+            no_op_repeats=no_op_repeats, no_op_subject=no_op_subject,
             completed_sequence_length=completed_sequence_length,
             plan_hint=plan_hint,
             turn3=f"{self.turn_in_level:03d}")
+
+    def _noop_key(self, action, row=None, col=None) -> tuple:
+        """Key of the no-visible-change tally: a click is a different control per target cell."""
+        name = str(action)
+        if name == "ACTION6" and row is not None and col is not None:
+            return (self.level, name, int(row), int(col))
+        return (self.level, name)
 
     def _truncate_old_grids(self):
         """Bound context so long games don't overflow the model window (HTTP 400 /

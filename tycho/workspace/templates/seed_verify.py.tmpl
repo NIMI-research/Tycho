@@ -6,7 +6,15 @@ import wmlib, world_model
 
 
 def _f(x):
-    return "n/a" if x is None else f"{x:.2f}"
+    # A rate reads 1.00 or 0.00 only when it is exactly that: 356 of 357 is "<1.00".
+    if x is None:
+        return "n/a"
+    s = f"{x:.2f}"
+    if x < 1 and float(s) >= 1:
+        return "<" + s
+    if x > 0 and float(s) <= 0:
+        return ">" + s
+    return s
 
 
 def _uses_unknown(d):
@@ -72,7 +80,15 @@ def _dynamics_status(stats, errors=()):
 def _first_divergence_label(fd):
     if not fd:
         return None
-    return f"L{fd['level']} turn {fd['turn']} action {fd['action']} — {fd['diff']}"
+    # The turn of a divergence is that of the frame the action produced.
+    return f"L{fd['level']} resulting frame turn {fd['turn']} action {fd['action']} — {fd['diff']}"
+
+
+def _misfire_frame(kind):
+    # Which frame the turn of an outcome misfire names. A false-* misfire is the decision frame
+    # outcome() was wrong on; every other kind is the frame the winning or fatal action was taken
+    # from.
+    return "decision frame" if str(kind).startswith("false-") else "pre-action frame"
 
 
 v = wmlib.verify(world_model)
@@ -203,7 +219,7 @@ else:
               f"game_over_on_nonterminal={_f(g.get('game_over_on_nonterminal'))} — "
               + "; ".join(diag) + ".")
         for kind, lvl, t in g["misfires"][:5]:
-            print(f"  {kind}: L{lvl} turn {t}")
+            print(f"  {kind}: L{lvl} {_misfire_frame(kind)} turn {t}")
 for e in (g.get("outcome_errors") or [])[:3]:
     print(f"OUTCOME: {e}")
 # Render bridge: the modeled terminal must also look like the frame that actually won (the observed

@@ -149,7 +149,7 @@ def test_dynamics_kickoff_names_the_first_failing_transition() -> None:
         '"matched":4,"evaluated":6}\nDYN:INACCURATE\nOUTCOME:skip\n'
     )
     assert reason.startswith("[auto-trigger #1 this level] ")
-    assert "the first failing transition is level 0 turn 3 (action ACTION2)" in reason
+    assert "the first failing transition is level 0 resulting frame turn 3 (action ACTION2)" in reason
     assert "4/6 graded transitions match" in reason
     assert "not necessarily the action that was just committed" in reason
     assert "A committed action's outcome diverged" not in reason
@@ -185,6 +185,25 @@ def test_outcome_kickoffs_quote_labels_the_verify_state_block_prints() -> None:
     game_over = _fire("DYN:ACCURATE\nOUTCOME:game_over_too_loose\n")
     assert '"decision-state false game_over" above 0.00' in game_over
     assert "decision-state false game_over=" in _VERIFY_STATE_PROBE
+
+
+def test_coverage_kickoffs_state_the_share_the_check_requires() -> None:
+    """A builder may leave cells unclaimed; where the check asks for more, it says how much."""
+    from tycho.agent.wm_signal import min_coverage
+
+    assert min_coverage() == 0.75      # the threshold itself is not changed
+    # The probe reads the same variable with the same default inside the sandbox.
+    assert 'os.environ.get("TYCHO_WM_MIN_COVERAGE", "0.75")' in wm_signal_module._WM_SIGNAL_PROBE
+    low = _fire(
+        'DETAIL:{"reason":"low_coverage","matched":3,"evaluated":3,"coverage":0.6}\n'
+        "DYN:INACCURATE\nOUTCOME:skip\n"
+    )
+    assert ("every cell the model claims matches, but render() leaves too many cells UNKNOWN to "
+            "count as a prediction (prediction_coverage=0.60, this check requires 0.75).") in low
+    terminal = _fire("DYN:ACCURATE\nOUTCOME:terminal_render\n")
+    assert ("does NOT render the observed winning grid, or claims less than 0.75 of its cells. "
+            "The [verify state] block shows terminal_render_exact<1.0 or the terminal render "
+            "coverage.") in terminal
 
 
 # ---- the real probe in a workspace -----------------------------------------------------------

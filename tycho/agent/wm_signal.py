@@ -38,11 +38,24 @@ probe_status != "ok" with no divergence, and the builder is not fired on it.
 from __future__ import annotations
 
 import json
+import os
 
 from tycho.workspace.sandbox import SandboxError
 
 
 PROBE_STATUSES = ("ok", "timeout", "unparsable", "error")
+
+
+def min_coverage() -> float:
+    """The share of cells render() has to claim before the probe calls a model predictive.
+
+    For text that states the rule (the builder prompt, the kickoff reasons). The probe below reads
+    the same variable with the same default, inside the sandbox process.
+    """
+    try:
+        return float(os.environ.get("TYCHO_WM_MIN_COVERAGE", "0.75"))
+    except ValueError:
+        return 0.75
 
 # A self-contained probe script (text). Run in the workspace via the sandboxed run_python path. The
 # verdict is three short lines on the REAL stdout, each flushed as soon as it is known:

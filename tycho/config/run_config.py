@@ -105,6 +105,13 @@ CONFIG_KEYS: list[ConfigKey] = [
         "podman or finch",
     ),
     ConfigKey("TYCHO_SANDBOX_IMAGE", "runtime", "tycho-python-sandbox:0.2", "workspace Python image"),
+    ConfigKey(
+        "TYCHO_SANDBOX_STDERR_IGNORE",
+        "runtime",
+        "",
+        "regular expressions, separated by a newline or ;;, for whole stderr lines of a sandboxed "
+        "call that are not returned as output of the program",
+    ),
     # ---- orchestration ----
     ConfigKey(
         "TYCHO_MODE",
@@ -114,10 +121,43 @@ CONFIG_KEYS: list[ConfigKey] = [
     ),
     ConfigKey("TYCHO_AGENT_GRAPH", "orchestration", "", "declarative agent-graph JSON (set from orchestration.agents); recorded for provenance"),
     ConfigKey("TYCHO_EDIT_FUNC", "orchestration", "", "add edit_function to world-model actors; builders always have it", boolean=True),
+    ConfigKey(
+        "TYCHO_COMMIT_PLAN_REFERENCE",
+        "orchestration",
+        "1",
+        "commit_actions accepts a per-action repeat count and, where a validated plan can be "
+        "recorded, a plan reference in place of actions; off = explicit actions only (the "
+        "earlier tool)",
+        boolean=True,
+    ),
+    ConfigKey(
+        "TYCHO_LEVEL_SUMMARY_MAX_ROUNDS",
+        "orchestration",
+        "3",
+        "model replies available to one level-boundary consolidation; the prompt states it",
+    ),
     ConfigKey("TYCHO_BUILDER_MAX_STEPS", "orchestration", "40", "builder subagent step budget"),
     ConfigKey("TYCHO_WM_MIN_COVERAGE", "orchestration", "0.75", "trigger-mode minimum prediction_coverage before dynamics are considered clean"),
+    ConfigKey(
+        "TYCHO_TRIGGER_INTERRUPT_UNGUARDED",
+        "orchestration",
+        "0",
+        "trigger policy: a failed automatic model check also stops a sequence committed under "
+        "guard none or sparse (the earlier behaviour); off = such a sequence runs on and the "
+        "builder runs once after it",
+        boolean=True,
+    ),
     ConfigKey("TYCHO_AUTO_PLAN_MAX_NODES", "orchestration", "50000", "node budget of the planner search run automatically after a world_model.py edit"),
     ConfigKey("TYCHO_AUTO_PLAN_TIMEOUT_S", "orchestration", "30", "wall-clock limit in seconds of that automatic planner search"),
+    ConfigKey(
+        "TYCHO_AUTO_PLAN_RECORD",
+        "orchestration",
+        "1",
+        "that automatic planner search replays a plan it finds and records it in "
+        "notes/validated_plan.json as plan.py does; off = it only reports the plan (the earlier "
+        "behaviour)",
+        boolean=True,
+    ),
     # ---- vision / perception ----
     ConfigKey("TYCHO_VISION", "vision", "1", "attach current-frame PNG each turn", boolean=True),
     ConfigKey("TYCHO_RENDER_SCALE", "vision", "", "px/cell override (empty = per-model profile)"),

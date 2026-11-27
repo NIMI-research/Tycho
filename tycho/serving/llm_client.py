@@ -155,24 +155,23 @@ def _plugin_config(cfg: LLMConfig, extension):
 
 def start_recording() -> None:
     _REC.buf = []
-    _REC.system = ""
     extension = _plugin()
     if extension is not None:
         extension.start_recording()
 
 
 def set_system_prompt(text: str) -> None:
-    _REC.system = text or ""
+    """Kept for callers and transport plugins. Call records carry the system prompt that was
+    sent with each call (see _record_call); no batch-level prompt is attached to them."""
     extension = _plugin()
     if extension is not None:
         extension.set_system_prompt(text)
 
 
 def take_recording() -> list:
+    """Calls recorded since the last take, as recorded: each keeps the system prompt of its own
+    call, also when that was empty."""
     out = list(getattr(_REC, "buf", None) or [])
-    system = getattr(_REC, "system", "")
-    if out and system and not out[0].get("system_prompt"):
-        out[0] = {**out[0], "system_prompt": system}
     if hasattr(_REC, "buf") and _REC.buf is not None:
         _REC.buf.clear()
     extension = _plugin()

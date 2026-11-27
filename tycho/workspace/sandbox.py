@@ -30,6 +30,73 @@ _NON_CLI_RUNTIMES = ("bubblewrap", "host")
 _CLI_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 MAX_STDOUT_CHARS = 16 * 1024 * 1024
 MAX_STDERR_CHARS = 1024 * 1024
+# Memory available to one sandboxed process under the container runtimes (their `--memory`
+# option). The host and bubblewrap runtimes set no limit.
+CONTAINER_MEMORY_LIMIT = "1g"
+
+# Lines that the execution infrastructure, not the workspace program, writes to the stderr of a
+# sandboxed call. A container client logs its own warnings and errors there: after a timeout,
+# for example, the harness removes the container itself and the client's `run --rm` then reports
+# that it could not remove it. Such a line says nothing about the program; it is kept out of
+# `SandboxResult.stderr` under every runtime. A pattern has to match one whole line, so a line
+# the program wrote is never altered or dropped in part.
+_INFRASTRUCTURE_STDERR_LINES = (
+    # structured log line of a container client:
+    #   time="…" level=warning|error msg="…" [key=value …]
+    re.compile(
+        r'time="[^"\n]*" level=(?:warning|error) msg="(?:[^"\\\n]|\\.)*"'
+        r'(?: [A-Za-z_][\w.-]*=(?:"(?:[^"\\\n]|\\.)*"|[^\s"]*))*'
+    ),
+)
+# Further patterns of the same kind: regular expressions, separated by a newline or `;;`, each
+# matched against a whole stderr line. Empty by default.
+STDERR_IGNORE_ENV = "TYCHO_SANDBOX_STDERR_IGNORE"
+
+
+def container_memory_limit_text() -> str:
+    """CONTAINER_MEMORY_LIMIT as written in model-facing text, e.g. "1 GB"."""
+    value = CONTAINER_MEMORY_LIMIT.strip()
+    unit = {"k": "KB", "m": "MB", "g": "GB"}.get(value[-1:].lower())
+    return f"{value[:-1]} {unit}" if unit else f"{value} bytes"
+
+
+@lru_cache(maxsize=8)
+def _configured_stderr_patterns(value: str) -> tuple[re.Pattern, ...]:
+    """The patterns named in a TYCHO_SANDBOX_STDERR_IGNORE value."""
+    patterns = []
+    for text in re.split(r"\n|;;", value):
+        text = text.strip()
+        if not text:
+            continue
+        try:
+            patterns.append(re.compile(text))
+        except re.error as exc:
+            raise SandboxError(
+                f"{STDERR_IGNORE_ENV}: invalid regular expression {text!r}: {exc}"
+            ) from exc
+    return tuple(patterns)
+
+
+def split_infrastructure_stderr(stderr: str) -> tuple[str, str]:
+    """Separate what the program wrote to stderr from what the infrastructure wrote.
+
+    Returns ``(program, infrastructure)``. Both keep their lines whole and in order; a line
+    belongs to the infrastructure only if one of ``_INFRASTRUCTURE_STDERR_LINES`` or of the
+    patterns in ``TYCHO_SANDBOX_STDERR_IGNORE`` matches all of it.
+    """
+    patterns = (
+        *_INFRASTRUCTURE_STDERR_LINES,
+        *_configured_stderr_patterns(os.environ.get(STDERR_IGNORE_ENV, "")),
+    )
+    program: list[str] = []
+    infrastructure: list[str] = []
+    for line in stderr.splitlines(keepends=True):
+        text = line.rstrip("\r\n")
+        if any(pattern.fullmatch(text) for pattern in patterns):
+            infrastructure.append(line)
+        else:
+            program.append(line)
+    return "".join(program), "".join(infrastructure)
 
 
 class SandboxError(RuntimeError):
@@ -38,10 +105,18 @@ class SandboxError(RuntimeError):
 
 @dataclass(frozen=True)
 class SandboxResult:
+    """Outcome of one sandboxed call.
+
+    ``stderr`` is what the program wrote. ``runtime_stderr`` holds the lines the execution
+    infrastructure wrote to the same stream (see ``split_infrastructure_stderr``); it is for
+    diagnosing the runtime and is not part of a tool result.
+    """
+
     stdout: str
     stderr: str
     returncode: int
     timed_out: bool = False
+    runtime_stderr: str = ""
 
 
 @lru_cache(maxsize=8)
@@ -160,8 +235,10 @@ class PythonSandbox:
     ) -> list[str]:
         ws = self._workspace(workspace)
         script_path = self._script(ws, script)
+        # -u: stdout/stderr are unbuffered in every runtime, so what a program printed before a
+        # timeout or a kill has reached the pipe and is returned as partial output.
         if self.runtime == "host":
-            return [sys.executable, "-B", str(script_path), *args]
+            return [sys.executable, "-B", "-u", str(script_path), *args]
         if self.runtime == "bubblewrap":
             relative_script = script_path.relative_to(ws).as_posix()
             runtime_prefix = Path(sys.prefix).resolve()
@@ -237,6 +314,7 @@ class PythonSandbox:
                 "--",
                 interpreter,
                 "-B",
+                "-u",
                 f"/workspace/{relative_script}",
                 *args,
             ]
@@ -261,7 +339,7 @@ class PythonSandbox:
             "--pids-limit",
             "64",
             "--memory",
-            "1g",
+            CONTAINER_MEMORY_LIMIT,
             "--cpus",
             "1",
             "--ulimit",
@@ -294,6 +372,7 @@ class PythonSandbox:
                 self.image,
                 "python",
                 "-B",
+                "-u",
                 f"/workspace/{relative_script}",
                 *args,
             ]
@@ -382,11 +461,13 @@ class PythonSandbox:
             raise SandboxError(
                 f"{self.runtime} could not stop timed-out workspace container"
             ) from cleanup_error
+        stderr, runtime_stderr = split_infrastructure_stderr("".join(captured["stderr"]))
         return SandboxResult(
             self._portable_output("".join(captured["stdout"]), ws),
-            self._portable_output("".join(captured["stderr"]), ws),
+            self._portable_output(stderr, ws),
             -1 if timed_out else (process.returncode or 0),
             timed_out=timed_out,
+            runtime_stderr=self._portable_output(runtime_stderr, ws),
         )
 
     def run_source(
@@ -480,7 +561,7 @@ class PythonSandbox:
         if result.timed_out:
             raise SandboxError(f"{self.runtime} sandbox check timed out")
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout).strip()
+            detail = (result.stderr or result.runtime_stderr or result.stdout).strip()
             raise SandboxError(
                 f"{self.runtime} sandbox check failed"
                 + (f": {detail}" if detail else "")

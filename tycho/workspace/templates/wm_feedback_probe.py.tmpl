@@ -14,7 +14,15 @@ except Exception as e:
 
 
 def _fmt(x):
-    return "n/a" if x is None else f"{x:.2f}"
+    # A rate reads 1.00 or 0.00 only when it is exactly that: 356 of 357 is "<1.00".
+    if x is None:
+        return "n/a"
+    s = f"{x:.2f}"
+    if x < 1 and float(s) >= 1:
+        return "<" + s
+    if x > 0 and float(s) <= 0:
+        return ">" + s
+    return s
 
 
 def _uses_unknown(d):
@@ -99,6 +107,13 @@ def _misfire_desc(kind):
     }.get(kind, kind)
 
 
+def _misfire_frame(kind):
+    # Which frame the turn of an outcome misfire names. A false-* misfire is the decision frame
+    # outcome() was wrong on; every other kind is the frame the winning or fatal action was taken
+    # from. (A dynamics divergence is labelled by its resulting frame instead.)
+    return "decision frame" if str(kind).startswith("false-") else "pre-action frame"
+
+
 def _level_stats(v, lvl):
     if lvl is None:
         return None
@@ -173,7 +188,8 @@ def _terminal_render_level_status(stats):
 def _first_divergence_label(fd):
     if not fd:
         return None
-    return f"L{fd['level']} turn {fd['turn']} action {fd['action']} — {fd['diff']}"
+    # The turn of a divergence is that of the frame the action produced.
+    return f"L{fd['level']} resulting frame turn {fd['turn']} action {fd['action']} — {fd['diff']}"
 
 
 # The sandbox does not inherit the harness environment; the harness passes these in (see
@@ -206,8 +222,67 @@ def _rss_mb():
         return peak / (1024.0 * 1024.0) if sys.platform == "darwin" else peak / 1024.0
     except Exception:
         return 0.0
-# A found plan is printed up to this many actions; plan.py prints and validates the whole plan.
+# A found plan is printed up to this many actions; plan.py prints the whole plan.
 _PLAN_SHOWN_ACTIONS = 40
+# Whether a plan this search finds is replayed through world_model.py and recorded in
+# notes/validated_plan.json, as plan.py does (passed in by the harness; on unless switched off).
+_PLAN_RECORD = os.environ.get("TYCHO_AUTO_PLAN_RECORD", "1").strip().lower() in ("1", "on", "true", "yes")
+# A workspace created by an earlier version carries a wmlib.py without the recording helpers.
+_PLAN_RECORDER = getattr(wmlib, "_write_validated_plan", None) if _PLAN_RECORD else None
+_PLAN_DISCARD_STALE = (
+    getattr(wmlib, "_discard_validated_plan_of_earlier_model", None) if _PLAN_RECORD else None
+)
+
+
+def _record_found_plan(start, plan, elapsed):
+    """Replay the found plan canonically and record it, the way plan.py does.
+
+    Returns the lines to print. Nothing is written unless the replay reaches level_complete.
+    """
+    validation = wmlib.validate_plan(
+        world_model, start, plan,
+        target=lambda s: wmlib.is_level_complete(world_model, s),
+        capture_renders=True,
+    )
+    if validation.get("status") != "found":
+        lines = [f"  PLANNER_VALIDATION: {validation.get('status')} after "
+                 f"{validation.get('steps_validated', 0)}/{len(plan)} step(s)"]
+        lines += [f"    {err}" for err in validation.get("errors") or []]
+        return lines + ["  PLANNER_ARTIFACT: none — the plan did not pass canonical replay and "
+                        "was not recorded" + _earlier_plan_note()]
+    artifact = _PLAN_RECORDER(
+        world_model, validation["plan"], validation.get("renders") or [], _PLAN_METHOD, elapsed,
+        recorded_by="automatic search after a world_model.py edit",
+    )
+    lines = ["  PLANNER_VALIDATION: canonical_replay=pass; final_outcome=level_complete"]
+    if not artifact:
+        return lines + ["  PLANNER_ARTIFACT: none — there is no current frame to anchor the plan to"]
+    key = wmlib.current_frame_key()
+    custom = ("; the planner.py in this workspace was not used"
+              if os.path.exists("planner.py") else "")
+    return lines + [
+        f"  PLANNER_ARTIFACT: {artifact} — recorded by this automatic search (generic "
+        f"{_PLAN_METHOD} search{custom}), {len(validation['plan'])} action(s) from L{key[0]} turn "
+        f"{key[1]}; the file holds the whole plan. It replaces any earlier recorded plan, and "
+        "the plan-tracking hints follow it. Run python plan.py only for a different search or a "
+        "custom planner.py."
+    ]
+
+
+def _earlier_plan_note():
+    """What became of an earlier recorded plan when this search recorded none ("" if none exists)."""
+    if _PLAN_DISCARD_STALE is None:
+        return ""
+    state = _PLAN_DISCARD_STALE()
+    if state == "removed":
+        return ("; the earlier notes/validated_plan.json was removed, because it was validated "
+                "against an earlier world_model.py and is out of date")
+    if state == "kept":
+        return ("; the earlier notes/validated_plan.json was validated against the current "
+                "world_model.py and is left unchanged")
+    if state == "unreadable":
+        return "; the earlier notes/validated_plan.json could not be read and is left unchanged"
+    return ""
 
 
 def _planner_probe():
@@ -283,7 +358,7 @@ def _planner_probe():
             )
             plan = plan_diag.get("plan") if plan_diag.get("status") == "found" else None
             plan_status = plan_diag.get("status", "no_plan_within_budget")
-        return {"status": plan_status, "limit_s": limit_s,
+        return {"status": plan_status, "limit_s": limit_s, "start": start,
                 "plan": plan, "action_count": action_count, "action_error": action_error,
                 "planner_diagnostics": plan_diag,
                 "subgoal_diagnostics": subgoal_diag,
@@ -327,7 +402,7 @@ def _outcome_diag(stats):
 
 def _terminal_mismatch_text(item):
     """What differed at one failed terminal-render check."""
-    where = f"L{item.get('level')} turn {item.get('turn')}"
+    where = f"L{item.get('level')} pre-action frame turn {item.get('turn')}"
     cells = item.get("cells") or []
     if not cells:
         return f"{where}: {item.get('note') or 'modeled terminal != observed winning frame'}"
@@ -465,7 +540,18 @@ try:
     elif current_dynamics_status == "unobserved":
         focus_kind = "next"
         focus_label = "explore_current_level"
-        focus_reason = "current level has no graded transition evidence yet; older-level mismatch remains visible"
+        # No current-level check failed on the way here, so a failing all-level status is an
+        # older level's. Name a mismatch only when there is one.
+        older_level_fails = (
+            all_dynamics_status in _FAIL
+            or initial_render_status in _FAIL
+            or outcome_status in ("error", "fail")
+            or terminal_render_status in _FAIL
+        )
+        focus_reason = "current level has no graded transition evidence yet; " + (
+            "older-level mismatch remains visible" if older_level_fails
+            else "no older-level check fails"
+        )
     elif all_dynamics_status in _FAIL:
         focus_kind = "next"
         focus_label = "plan_or_act_on_current_level"
@@ -551,7 +637,7 @@ try:
         if current_outcome_status == "fail":
             for kind, lvl, t in [m for m in misfires if m[1] == current_level
                                  and m[0] != "terminal-render"][:3]:
-                print(f"    {_misfire_desc(kind)}: L{lvl} turn {t}")
+                print(f"    {_misfire_desc(kind)}: L{lvl} {_misfire_frame(kind)} turn {t}")
 
         line = f"  CURRENT_LEVEL_TERMINAL_RENDER_STATUS: {current_terminal_render_status}"
         if current_terminal_render_status in ("pass_partial", "pass_with_unknown"):
@@ -601,7 +687,8 @@ try:
         if older:
             kind, lvl, t = older[0]
             more = f" (+{len(older) - 1} more)" if len(older) > 1 else ""
-            print(f"  first older-level outcome misfire: {_misfire_desc(kind)}: L{lvl} turn {t}{more}")
+            print(f"  first older-level outcome misfire: {_misfire_desc(kind)}: "
+                  f"L{lvl} {_misfire_frame(kind)} turn {t}{more}")
     if terminal_render_status in _FAIL:
         older = [m for m in terminal_mismatches if m.get("level") != current_level]
         if older:
@@ -667,6 +754,7 @@ try:
             search = (f", expanded={diag.get('expanded_nodes')}, seen={diag.get('seen_states')}, "
                       f"frontier_remaining={diag.get('frontier_remaining')}")
         status = pr.get("status")
+        plan_found = False
         if status == "found":
             plan = pr.get("plan") or []
             if not plan:
@@ -679,8 +767,25 @@ try:
                 print(f"  PLANNER_PLAN_LEN: {len(plan)}")
                 print(f"  PLANNER_FIRST_ACTION: {_compact_action(plan[0])}")
                 print(f"  first_actions = {acts}"
-                      + (f" ... (+{len(plan) - len(shown)} more; python plan.py prints the whole plan)"
+                      + (f" ... (+{len(plan) - len(shown)} more"
+                         + (")" if _PLAN_RECORDER else "; python plan.py prints the whole plan)")
                          if len(plan) > len(shown) else ""))
+                plan_found = True
+                if _PLAN_RECORDER is None:
+                    # This probe only searches. plan.py is what replays a plan canonically and
+                    # writes the artifact the plan-tracking hints read.
+                    print("  PLANNER_ARTIFACT: none — search result only; this automatic search does not "
+                          "validate or record a plan, and notes/validated_plan.json is unchanged. Run "
+                          "python plan.py to validate a plan and record it.")
+                else:
+                    # The search result above must survive a replay that runs into the outer limit.
+                    sys.stdout.flush()
+                    try:
+                        for line in _record_found_plan(pr.get("start"), plan, elapsed):
+                            print(line)
+                    except Exception as e:
+                        print(f"  PLANNER_ARTIFACT: none — recording the plan failed "
+                              f"({type(e).__name__}: {e}); run python plan.py to validate and record it")
         elif status == "no_plan_within_budget":
             print(f"  PLANNER_STATUS: no_plan_within_budget (elapsed_s={elapsed:.2f}{search})")
             print("  interpretation = the verification above still holds; this can mean wrong outcome(), "
@@ -715,6 +820,23 @@ try:
                 print("  traceback_tail:")
                 for line in str(pr.get("traceback_tail")).splitlines()[-12:]:
                     print(f"    {line}")
+        if not plan_found:
+            # This search recorded no plan. An earlier recorded plan stays unless it is out of
+            # date by the rule the plan-tracking hints apply (validated against another model).
+            try:
+                earlier = _earlier_plan_note()
+            except Exception as e:
+                earlier = f"; the earlier recorded plan could not be checked ({type(e).__name__}: {e})"
+            if earlier:
+                print("  PLANNER_ARTIFACT: no plan recorded by this search" + earlier)
+        default_action_states = int(
+            diag.get("default_action_states")
+            or (pr.get("subgoal_diagnostics") or {}).get("default_action_states") or 0)
+        if default_action_states:
+            # The search fell back to a fixed action set; say so next to its result.
+            print(f"  PLANNER_DEFAULT_ACTIONS: actions(state) returned no candidate actions at "
+                  f"{default_action_states} expanded state(s); the search used the default set "
+                  "ACTION1-ACTION4 there instead of candidates from your actions()")
         if pr.get("action_error"):
             print(f"  initial_action_count_error = {pr['action_error']}")
         if diag.get("errors"):

@@ -25,8 +25,26 @@ REPORT_FILE = "notes/world_model_report.md"
 # meta-reflection on the builder is gated by the same TYCHO_META_REFLECT flag as the actor (dev aid:
 # the builder is where world-model-API friction surfaces, so its feedback is especially valuable).
 _META_REFLECT = os.environ.get("TYCHO_META_REFLECT", "") in ("1", "on", "true")
-_BUILDER_SYS = render_prompt("builder.system", colormap=COLORMAP, report_file=REPORT_FILE,
-                             meta_reflect=_META_REFLECT)
+
+
+def builder_system_prompt(*, auto_plan_record: bool = True,
+                          harness_fires_builder: bool = False) -> str:
+    """The builder's system prompt for one run configuration.
+
+    ``auto_plan_record`` says whether the planner search in the edit feedback records the plan
+    it finds (TYCHO_AUTO_PLAN_RECORD); the prompt describes that search accordingly.
+    ``harness_fires_builder`` is the trigger policy, the only one with an automatic model check:
+    there the prompt states the share of cells render() has to claim before that check stops
+    asking for a repair.
+    """
+    from tycho.agent.wm_signal import min_coverage
+
+    return render_prompt("builder.system", colormap=COLORMAP, report_file=REPORT_FILE,
+                         meta_reflect=_META_REFLECT, auto_plan_record=auto_plan_record,
+                         trigger_min_coverage=min_coverage() if harness_fires_builder else None)
+
+
+_BUILDER_SYS = builder_system_prompt()
 
 
 # AUTO-ATTACHED VERIFY STATE — runs at the start of every build pass and is injected as a user
@@ -49,6 +67,31 @@ except Exception as e:
           f"write a first model."); sys.exit(0)
 try:
     import numpy as np
+    def _ratio(x, digits=2):
+        # A rate reads 1.00 or 0.00 only when it is exactly that: 356 of 357 is "<1.00".
+        if x is None:
+            return "n/a"
+        s = f"{x:.{digits}f}"
+        if x < 1 and float(s) >= 1:
+            return "<" + s
+        if x > 0 and float(s) <= 0:
+            return ">" + s
+        return s
+    def _misfire_frame(kind):
+        # Which frame the turn of an outcome misfire names. A false-* misfire is the decision
+        # frame outcome() was wrong on; every other kind is the frame the winning or fatal action
+        # was taken from. (A dynamics divergence is labelled by its resulting frame instead.)
+        return "decision frame" if str(kind).startswith("false-") else "pre-action frame"
+    def _terminal_mismatch_text(item):
+        # What differed at one failed terminal-render check (same wording as the edit feedback).
+        where = f"L{item.get('level')} pre-action frame turn {item.get('turn')}"
+        cells = item.get("cells") or []
+        if not cells:
+            return f"{where}: {item.get('note') or 'modeled terminal != observed winning frame'}"
+        shown = "; ".join(f"({r},{c}) predicted {p} observed {o}" for r, c, p, o in cells)
+        more = int(item.get("n_cells", len(cells))) - len(cells)
+        return (f"{where}: {item.get('n_cells', len(cells))} claimed cell(s) differ: {shown}"
+                f"{f' (+{more} more)' if more > 0 else ''}")
     def _cov_status(cov):
         if cov is None:
             return "unobserved"
@@ -58,7 +101,7 @@ try:
             return "complete"
         return "partial"
     def _cov_desc(cov, status):
-        cov_s = "n/a" if cov is None else f"{cov:.2f}"
+        cov_s = _ratio(cov)
         if status == "complete":
             return f"{cov_s} complete: render() claimed every cell"
         if status == "partial":
@@ -85,8 +128,8 @@ try:
     init_acc = v.get("initial_render_accuracy")
     init_strict = v.get("initial_render_strict_accuracy")
     print(f"[verify state] initial render: accepted_level_start_accuracy="
-          f"{'n/a' if init_acc is None else f'{init_acc:.2f}'}; strict_level_start_accuracy="
-          f"{'n/a' if init_strict is None else f'{init_strict:.2f}'} over "
+          f"{_ratio(init_acc)}; strict_level_start_accuracy="
+          f"{_ratio(init_strict)} over "
           f"{v.get('n_initial_render', 0)} level start(s)")
     _cur_key = wmlib.current_frame_key()
     _cur_level = _cur_key[0] if _cur_key is not None else None
@@ -105,9 +148,9 @@ try:
                   f"transitions={v.get('archived_transitions', 0)}, "
                   f"observed-changing={v.get('archived_observed_changed', 0)}")
     else:
-        sim_s = "n/a" if sim is None else f"{sim:.2f}"
+        sim_s = _ratio(sim)
         cell = v.get("cell_accuracy")
-        cell_s = "n/a" if cell is None else f"{cell:.3f}"
+        cell_s = _ratio(cell, 3)
         print(f"[verify state] simulation_accuracy={sim_s}; dynamics replay "
               f"matched={v.get('n_matched', 0)}/evaluated={nc}/observed={nt} "
               "current-attempt transitions")
@@ -122,21 +165,21 @@ try:
             cov = v.get("prediction_coverage")
             known = v.get("known_cell_accuracy")
             cov_status = v.get("prediction_coverage_status") or _cov_status(cov)
-            known_s = "n/a" if known is None else f"{known:.2f}"
+            known_s = _ratio(known)
             print(f"  prediction_coverage={_cov_desc(cov, cov_status)}; known_cell_accuracy={known_s}; "
                   f"UNKNOWN used on {v.get('unknown_used', 0)} transition(s)")
         if cell is not None and (sim is not None and sim < 0.999 or v.get("unknown_used")):
             print(f"  cell_accuracy={cell_s} strict full-grid diagnostic (UNKNOWN counts as non-matching)")
         pl = {k: lv.get("simulation_accuracy") for k, lv in (v.get("per_level") or {}).items()}
         if pl:
-            cells = ", ".join(f"L{k}={'n/a' if x is None else f'{x:.2f}'}" for k, x in sorted(pl.items()))
+            cells = ", ".join(f"L{k}={_ratio(x)}" for k, x in sorted(pl.items()))
             print(f"  per-level: {cells}")
         cur_key = wmlib.current_frame_key()
         cur_level = cur_key[0] if cur_key is not None else None
         cur = _level_stats(v, cur_level)
         if cur_level is not None and cur:
             cur_sim = cur.get("simulation_accuracy")
-            cur_s = "n/a" if cur_sim is None else f"{cur_sim:.2f}"
+            cur_s = _ratio(cur_sim)
             print(f"  current level L{cur_level}: simulation_accuracy={cur_s}; "
                   f"matched={cur.get('n_matched', 0)}/evaluated={cur.get('n_changing', 0)}/"
                   f"observed={cur.get('n_total', 0)}")
@@ -155,8 +198,8 @@ try:
             # Decision-state false positives ARE falsifiable without any observed terminal: every
             # ordinary frame is a state where the level had not ended. Report them here too, so a
             # too-loose outcome() is visible before the first terminal is seen.
-            lc_nt_s = "n/a" if lc_nt is None else f"{lc_nt:.2f}"
-            go_nt_s = "n/a" if go_nt is None else f"{go_nt:.2f}"
+            lc_nt_s = _ratio(lc_nt)
+            go_nt_s = _ratio(go_nt)
             parts = []
             if (lc_nt or 0) > 0:
                 parts.append("LEVEL_COMPLETE TOO LOOSE (labels a decision state as a win)")
@@ -167,12 +210,12 @@ try:
                   f"decision-state false game_over={go_nt_s} (want 0.00) — "
                   f"{' + '.join(parts) or 'OK'}")
             for kind, lvl, tn in (g.get("misfires") or [])[:5]:
-                print(f"    {_misfire_desc(kind)}: L{lvl} turn {tn}")
+                print(f"    {_misfire_desc(kind)}: L{lvl} {_misfire_frame(kind)} turn {tn}")
         else:
-            lc_t_s = "n/a" if lc_t is None else f"{lc_t:.2f}"
-            lc_nt_s = "n/a" if lc_nt is None else f"{lc_nt:.2f}"
-            go_t_s = "n/a" if go_t is None else f"{go_t:.2f}"
-            go_nt_s = "n/a" if go_nt is None else f"{go_nt:.2f}"
+            lc_t_s = _ratio(lc_t)
+            lc_nt_s = _ratio(lc_nt)
+            go_t_s = _ratio(go_t)
+            go_nt_s = _ratio(go_nt)
             pred_ok = bool(g.get("outcome_ok", g.get("ok")))
             render_ok = g.get("terminal_render_ok")
             if pred_ok and render_ok is not False:
@@ -198,9 +241,9 @@ try:
             tre = g.get("terminal_render_exact")
             if g.get("terminal_render_unknown_used"):
                 strict = g.get("terminal_render_strict_exact")
-                strict_s = "n/a" if strict is None else f"{strict:.2f}"
+                strict_s = _ratio(strict)
                 trc = g.get("terminal_render_cell")
-                trc_s = "n/a" if trc is None else f"{trc:.2f}"
+                trc_s = _ratio(trc)
                 cov = g.get("terminal_render_prediction_coverage")
                 cov_status = g.get("terminal_render_coverage_status") or _cov_status(cov)
                 bits = [f"UNKNOWN on {g.get('terminal_render_unknown_used')} terminal(s)"]
@@ -209,14 +252,20 @@ try:
                       f"canonical_cell={trc_s}.")
             if tre is not None and (tre < 0.999 or (g.get("terminal_render_coverage_status") == "vacuous")):
                 trc = g.get("terminal_render_cell")
-                trc_s = "n/a" if trc is None else f"{trc:.2f}"
+                trc_s = _ratio(trc)
                 cov = g.get("terminal_render_prediction_coverage")
                 cov_status = g.get("terminal_render_coverage_status") or _cov_status(cov)
-                print(f"  terminal render: exact={tre:.2f} coverage={_cov_desc(cov, cov_status)} "
+                print(f"  terminal render: exact={_ratio(tre)} coverage={_cov_desc(cov, cov_status)} "
                       f"cell={trc_s} — your win state does not reproduce "
                       f"the OBSERVED winning frame; fix transition()/render() at the winning action.")
+                # Which cells: the same per-level detail the edit feedback prints.
+                _mismatches = g.get("terminal_render_mismatches") or []
+                for item in _mismatches[:3]:
+                    print(f"    {_terminal_mismatch_text(item)}")
+                if len(_mismatches) > 3:
+                    print(f"    (+{len(_mismatches) - 3} more level(s))")
             for kind, lvl, tn in (g.get("misfires") or [])[:5]:
-                print(f"    {_misfire_desc(kind)}: L{lvl} turn {tn}")
+                print(f"    {_misfire_desc(kind)}: L{lvl} {_misfire_frame(kind)} turn {tn}")
     except Exception as e:
         print(f"  (outcome channel check raised {type(e).__name__}: {e})")
     try:
@@ -249,8 +298,11 @@ try:
             print("  model reproduces every observed transition. Refine outcome() if open hypotheses, "
                   "else 'done'.")
         sys.exit(0)
-    print(f"  first divergence: L{fd['level']} turn {fd['turn']} action {fd['action']} — {fd['diff']}")
-    # show the cells your model gets wrong on this transition (every cell is graded — no HUD mask)
+    # The turn of a divergence is the frame the action produced (see the PNG labels in the kickoff).
+    print(f"  first divergence: L{fd['level']} resulting frame turn {fd['turn']} "
+          f"action {fd['action']} — {fd['diff']}")
+    # show the cells your model gets wrong on this transition (every claimed cell is graded —
+    # there is no HUD mask; cells render() leaves -1 are not graded)
     fr = wmlib.frames(); ts = wmlib.transitions()
     tr = next((t for t in ts if t["level"]==fd["level"] and t["turn"]==fd["turn"]), None)
     if tr is None: sys.exit(0)
@@ -291,12 +343,12 @@ def _verify_state(executor) -> tuple[str, tuple[int, int] | None]:
                 f"({type(exc).__name__}: {str(exc)[:200]}). This says nothing about world_model.py; "
                 "run python verify.py yourself before relying on the model."), None
     text = (out or "[verify state] probe produced no output").strip()
-    # parse the structured "first divergence: L<n> turn <t> action <a>" line out of the text
-    # output, so the builder caller can read frame PNGs for that transition without re-running
-    # verify (the probe just spent compute on it).
+    # parse the structured "first divergence: L<n> resulting frame turn <t> action <a>" line out
+    # of the text output, so the builder caller can read frame PNGs for that transition without
+    # re-running verify (the probe just spent compute on it).
     coords = None
     import re
-    m = re.search(r"first divergence: L(\d+) turn (\d+)", text)
+    m = re.search(r"first divergence: L(\d+) (?:resulting frame )?turn (\d+)", text)
     if m:
         coords = (int(m.group(1)), int(m.group(2)))
     return text, coords
@@ -307,10 +359,13 @@ class WorldModelBuilder:
     and writing the report. Shares the actor's ToolExecutor/workspace; keeps its OWN short
     conversation (not the actor's history) so its prompt stays lean."""
 
-    def __init__(self, cfg, executor, tools_spec, *, effort, max_tokens, max_steps=None):
+    def __init__(self, cfg, executor, tools_spec, *, effort, max_tokens, max_steps=None,
+                 system_prompt: str | None = None):
         self.cfg = cfg
         self.exec = executor
         self.tools_spec = tools_spec
+        # The prompt of this run's configuration; the module default when none is given.
+        self.system_prompt = system_prompt or _BUILDER_SYS
         self.effort = effort
         self.max_tokens = max_tokens
         # Generous default: the builder spends passes UNDERSTANDING (read frames, diff them,
@@ -383,7 +438,7 @@ class WorldModelBuilder:
             nonlocal previous_response_id, chain_sent_upto
             live = continuity and previous_response_id is not None
             kwargs = {
-                "system": _BUILDER_SYS,
+                "system": self.system_prompt,
                 "max_tokens": self.max_tokens,
                 "effort": self.effort,
                 "call_type": "builder",
@@ -422,7 +477,8 @@ class WorldModelBuilder:
         log_io = os.environ.get("LLM_LOG") == "1"
         if log_io:
             from tycho.serving.llm_client import set_system_prompt
-            set_system_prompt(_BUILDER_SYS)  # identify builder calls in the recorded trace
+            # Retained call; builder records carry this prompt per call (chat_tools(system=...)).
+            set_system_prompt(self.system_prompt)
         for _ in range(call_limit):
             reply = builder_chat()
             self.calls += 1

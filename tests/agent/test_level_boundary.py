@@ -128,16 +128,18 @@ def _run(mode: str, *, summary_writes_note: bool = True) -> dict[str, bool]:
                 "new_level_prompt_no_previous_terminal_block": "[previous level WON]" not in history_text,
                 "new_level_prompt_mentions_carry_files": (
                     "If notes/level_0_insights.md exists, read it." in history_text
+                    and "If you have derived a reliable world model" not in history_text
                     and (
-                        # The stub actor never edits world_model.py, so an actor-owned model is
-                        # still the seed template and the level start says so instead.
-                        "world_model.py is still the unedited seed template; it models nothing yet."
+                        # Neither the stub actor nor the stub builder ever edits world_model.py, so
+                        # it is still the seed template and the level start says so, naming who
+                        # has not written it.
+                        "world_model.py is still the unedited seed template; it models nothing yet. "
+                        "The file persists across levels and is only changed by your own edits."
                         in history_text
-                        and "If you have derived a reliable world model" not in history_text
                         if agent._mode_spec.actor_writes_wm
-                        else "If you have derived a reliable world model" in history_text
-                        and "whether init_state() still holds" in history_text
-                        and "unedited seed template" not in history_text
+                        else "world_model.py is still the unedited seed template; the builder has "
+                        "not written a model yet." in history_text
+                        and "it models nothing yet" not in history_text
                     )
                 ),
                 "agent_advanced_to_level_1": agent.level == 1 and agent.turn_in_level == 1,
@@ -268,6 +270,188 @@ def test_level_summary_tool_failure_is_fully_fail_open() -> None:
             assert "RuntimeError during level consolidation" in note
     finally:
         _restore_env(old_env)
+
+
+def _consolidation_cut_off(rounds: str | None) -> tuple[int, str, str]:
+    """Run one consolidation in which every reply still calls a tool and none writes the note."""
+    old_env = _set_env("single")
+    os.environ["TYCHO_SANDBOX_RUNTIME"] = "host"
+    if rounds is None:
+        os.environ.pop("TYCHO_LEVEL_SUMMARY_MAX_ROUNDS", None)
+    else:
+        os.environ["TYCHO_LEVEL_SUMMARY_MAX_ROUNDS"] = rounds
+    try:
+        from tycho.agent.agent import TychoAgent
+
+        class StubTycho(TychoAgent):
+            def __init__(self):
+                super().__init__()
+                self.summary_calls = 0
+
+            def _chat(self, call_type, max_tokens=None):
+                assert call_type == "level_summary"
+                self.summary_calls += 1
+                return {"text": "still inspecting", "tool_calls": [{
+                    "id": f"r{self.summary_calls}", "name": "read_file",
+                    "input": {"path": "level_0/terminal.json"},
+                }]}
+
+        with TemporaryDirectory() as td:
+            agent = StubTycho()
+            agent.reset("boundary_rounds", [GameAction.ACTION1], ws_root=td)
+            agent.ws.record_solved(0, "ACTION1")
+            agent.ws.record_terminal(0, [[1]], action="ACTION1")
+            agent._summarize_level()
+            prompt = next(
+                message["content"] for message in agent.history
+                if message.get("role") == "user" and isinstance(message.get("content"), str)
+                and "COMPLETED level" in message["content"]
+            )
+            note = (Path(agent.ws.dir) / "notes" / "level_0_insights.md").read_text()
+            return agent.summary_calls, prompt, note
+    finally:
+        _restore_env(old_env)
+
+
+def test_consolidation_prompt_states_the_reply_limit_the_loop_enforces() -> None:
+    calls, prompt, note = _consolidation_cut_off(None)
+
+    # Unchanged behaviour: three replies, then the deterministic fallback note.
+    assert calls == 3
+    assert "LLM consolidation did not produce the requested note" in note
+    assert "summary pass did not create the requested note" in note
+    # The prompt now says so and asks for the required note before anything else.
+    assert "This step gives you at most 3 replies and ends earlier when a reply contains no tool call" in prompt
+    assert prompt.index("First, in your first reply, write a concise carry-forward summary") < prompt.index(
+        "After that, with the replies that remain, use the terminal evidence"
+    )
+
+
+def test_consolidation_reply_limit_follows_the_setting() -> None:
+    calls, prompt, _note = _consolidation_cut_off("5")
+
+    assert calls == 5
+    assert "This step gives you at most 5 replies" in prompt
+
+
+def test_consolidation_reply_limit_setting_is_validated_and_recorded() -> None:
+    import pytest
+
+    from tycho.config.run_config import BUILTIN_CONFIG_KEYS, _BY_ENV, _flatten, recorded_config
+    from tycho.config.settings import TychoSettings
+
+    old_env = _set_env("single")
+    try:
+        os.environ.pop("TYCHO_LEVEL_SUMMARY_MAX_ROUNDS", None)
+        assert TychoSettings.from_env().level_summary_max_rounds == 3
+        key = _BY_ENV["TYCHO_LEVEL_SUMMARY_MAX_ROUNDS"]
+        assert key.default == "3" and key.section == "orchestration"
+        assert key in BUILTIN_CONFIG_KEYS
+        assert _flatten({"orchestration": {"level_summary_max_rounds": 6}}) == {
+            "TYCHO_LEVEL_SUMMARY_MAX_ROUNDS": 6}
+        recorded = recorded_config()
+        assert recorded["by_section"]["orchestration"]["TYCHO_LEVEL_SUMMARY_MAX_ROUNDS"] == {
+            "value": "3", "source": "default"}
+
+        os.environ["TYCHO_LEVEL_SUMMARY_MAX_ROUNDS"] = "6"
+        assert TychoSettings.from_env().level_summary_max_rounds == 6
+        recorded = recorded_config()
+        assert recorded["by_section"]["orchestration"]["TYCHO_LEVEL_SUMMARY_MAX_ROUNDS"] == {
+            "value": "6", "source": "env"}
+
+        os.environ["TYCHO_LEVEL_SUMMARY_MAX_ROUNDS"] = "0"
+        with pytest.raises(ValueError, match="level_summary_max_rounds"):
+            TychoSettings.from_env()
+    finally:
+        _restore_env(old_env)
+
+
+def test_builder_handoff_during_consolidation_is_refused_by_name() -> None:
+    """In the orchestrator policy the call is answered by name, not as an unknown tool."""
+    old_env = _set_env("orchestrator")
+    os.environ["TYCHO_SANDBOX_RUNTIME"] = "host"
+    try:
+        from tycho.agent.agent import TychoAgent
+        from tycho.workspace.agent_tools import canonical
+
+        class StubTycho(TychoAgent):
+            def __init__(self):
+                super().__init__()
+                self.summary_calls = 0
+                self.builder_reasons: list[str] = []
+                self.offered: set[str] = set()
+
+            def _invoke_builder(self, reason: str, *, reserve_calls: int = 0) -> str:
+                self.builder_reasons.append(reason)
+                return "World-model builder report (stub)"
+
+            def _chat(self, call_type, max_tokens=None):
+                assert call_type == "level_summary"
+                self.summary_calls += 1
+                self.offered = {
+                    canonical(tool["name"])
+                    for tool in getattr(self, "_active_tools_spec", self._tools_spec)
+                }
+                if self.summary_calls == 1:
+                    return {"text": "asking the builder", "tool_calls": [{
+                        "id": "b1", "name": "invoke_builder", "input": {"reason": "model the goal"},
+                    }]}
+                if self.summary_calls == 2:
+                    return {"text": "writing the note", "tool_calls": [{
+                        "id": "w1", "name": "write_file", "input": {
+                            "path": "notes/level_0_insights.md", "content": "goal: reach the mark\n"},
+                    }]}
+                return {"text": "done", "tool_calls": []}
+
+        with TemporaryDirectory() as td:
+            agent = StubTycho()
+            agent.reset("boundary_builder_call", [GameAction.ACTION1], ws_root=td)
+            agent.ws.record_solved(0, "ACTION1")
+            agent.ws.record_terminal(0, [[1]], action="ACTION1")
+            agent._summarize_level()
+
+            outputs = [
+                result["output"]
+                for message in agent.history if message.get("role") == "tool"
+                for result in message.get("results", [])
+            ]
+            prompt = next(
+                message["content"] for message in agent.history
+                if message.get("role") == "user" and isinstance(message.get("content"), str)
+                and "COMPLETED level" in message["content"]
+            )
+            assert outputs[0] == (
+                "(invoke_builder is unavailable during level consolidation; the builder was not "
+                "run. Write model-relevant insight to notes/world_model.md and invoke the builder "
+                "on the next level.)"
+            )
+            assert not any("unknown tool" in output for output in outputs)
+            assert agent.builder_reasons == []          # nothing ran, as before
+            # The tool list of the call is the actor's own (unchanged), so the prompt says it.
+            assert "invoke_builder" in agent.offered
+            assert ("world_model.py is builder-owned in this mode. `invoke_builder` is not "
+                    "available in this step.") in prompt
+            assert (Path(agent.ws.dir) / "notes" / "level_0_insights.md").read_text() == (
+                "goal: reach the mark\n")
+    finally:
+        _restore_env(old_env)
+
+
+def test_only_the_orchestrator_consolidation_prompt_mentions_the_builder_handoff() -> None:
+    from tycho.prompts.render import render_prompt
+
+    def scribe(**context) -> str:
+        return render_prompt("scribe.user", level=2, max_rounds=3, **context)
+
+    assert "`invoke_builder` is not available in this step." in scribe(
+        actor_writes_wm=False, wm_variant="orch")
+    for context in (
+        {"actor_writes_wm": False, "wm_variant": "trigger"},
+        {"actor_writes_wm": False, "wm_variant": "none"},
+        {"actor_writes_wm": True, "wm_variant": "single"},
+        {"actor_writes_wm": False},
+    ):
+        assert "invoke_builder" not in scribe(**context), context
 
 
 def main() -> int:

@@ -162,6 +162,10 @@ def _parse_grid_text(text: str) -> list[list[int]]:
 # transition() is the identity and its outcome() never completes, so such a result says nothing
 # about the game.
 SEED_MODEL_NOTE = "world_model.py is still the unedited seed template; it models nothing yet."
+# The same fact for an actor that does not own the model (orchestrator and trigger policies).
+SEED_MODEL_NOTE_BUILDER = (
+    "world_model.py is still the unedited seed template; the builder has not written a model yet."
+)
 
 
 class GameWorkspace:
@@ -199,6 +203,8 @@ class GameWorkspace:
         self.render_scale = render_scale
         self.prev_grid = None      # for the within-level diff; reset on a new level
         self.turns: list[dict] = []  # lightweight observation index
+        # identity of the validated plan already reported as not followed (said once per plan)
+        self._plan_not_followed_reported: str | None = None
         # Exact resume restores the complete committed directory before constructing this object.
         # Do not refresh even harness-authored helpers here: changing any byte would make the
         # resumed workspace differ from the checkpoint the actor previously observed.
@@ -714,49 +720,130 @@ class GameWorkspace:
         p.write_text(content)
         return f"wrote {len(content)} bytes to {path}"
 
-    def validated_plan_hint(self, grid, *, level: int, turn: int, available=()) -> str | None:
-        """Return the next canonical-plan action only while its observed trajectory still matches.
+    def validated_plan_position(self, grid, *, level: int, turn: int) -> dict:
+        """Where the recorded plan stands against what was executed and observed since its start.
 
-        plan.py writes the artifact after replaying a candidate through world_model.py. The actor
-        still commits one action at a time; this compact hint carries the plan across turns and
-        stops at a changed model, an unavailable action, or the first unexpected frame.
+        The one place that decides whether notes/validated_plan.json is current; the per-turn hint
+        and a commitment that refers to the plan both read it. ``status`` is one of
+
+          none           no plan the harness can follow from this frame (``reason`` says why)
+          model_changed  world_model.py is not the file the plan was validated against
+          not_followed   the actions executed since the plan's start are not its prefix
+                         (``deviation``: 1-based index of the first planned action not executed)
+          diverged       the planned actions were executed, the observed frame is not the predicted
+          complete       all planned actions were executed and the frames matched
+          current        ``offset`` planned actions were executed and the frames matched;
+                         ``actions[offset:]`` remain
+
+        Every status except ``none`` carries ``plan_length``; ``plan_key`` identifies the artifact.
         """
         artifact_path = self.dir / "notes" / "validated_plan.json"
         model_path = self.dir / "world_model.py"
         try:
-            artifact = json.loads(artifact_path.read_text())
+            artifact_text = artifact_path.read_text()
+        except OSError:
+            return {"status": "none",
+                    "reason": "no validated plan is recorded (notes/validated_plan.json does not exist)"}
+        try:
+            artifact = json.loads(artifact_text)
             start = artifact["start"]
             actions = artifact["actions"]
-            expected = artifact["expected_grid_sha256"]
             plan_length = int(artifact["plan_length"])
+            expected = artifact["expected_grid_sha256"]
             if (
                 artifact.get("status") != "validated"
                 or plan_length != len(actions)
                 or plan_length != len(expected)
-                or int(start["level"]) != int(level)
             ):
-                return None
+                return {"status": "none",
+                        "reason": "notes/validated_plan.json is not a complete validated plan"}
+            if int(start["level"]) != int(level):
+                return {"status": "none",
+                        "reason": f"the recorded plan was validated on level {int(start['level'])}, "
+                                  f"not on the current level {int(level)}"}
+            base = {"plan_length": plan_length,
+                    "plan_key": hashlib.sha256(artifact_text.encode()).hexdigest()}
             model_hash = hashlib.sha256(model_path.read_bytes()).hexdigest()
             if model_hash != artifact.get("world_model_sha256"):
-                return "Validated plan paused: world_model.py changed after validation; re-plan before continuing."
+                return {"status": "model_changed", **base}
             offset = int(turn) - int(start["turn"])
             if offset < 0 or offset > plan_length:
-                return None
+                return {"status": "none",
+                        "reason": f"the recorded plan starts at turn {int(start['turn'])} of this "
+                                  f"level and has {plan_length} action(s); turn {int(turn)} is "
+                                  "outside it"}
+            deviation = self._plan_deviation(actions, int(level), int(start["turn"]), int(turn))
+            if deviation is not None:
+                # Something other than the plan was executed, so its predicted frames say nothing
+                # about the observed one.
+                return {"status": "not_followed", "deviation": deviation, **base}
             grid_hash = hashlib.sha256(np.asarray(grid, dtype=np.int16).tobytes()).hexdigest()
             expected_hash = start["grid_sha256"] if offset == 0 else expected[offset - 1]
             if grid_hash != expected_hash and not (
                 offset > 0 and self._plan_step_matches_claimed_cells(artifact, offset - 1, grid)
             ):
+                return {"status": "diverged", "offset": offset, **base}
+            if offset == plan_length:
+                return {"status": "complete", "offset": offset, **base}
+            return {"status": "current", "offset": offset, "actions": actions, **base}
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return {"status": "none",
+                    "reason": "notes/validated_plan.json could not be read as a validated plan"}
+
+    def validated_plan_hint(self, grid, *, level: int, turn: int, available=(),
+                            actor_can_replan: bool = True) -> str | None:
+        """Return the next canonical-plan action only while its observed trajectory still matches.
+
+        plan.py writes the artifact after replaying a candidate through world_model.py. The actor
+        still commits one action at a time; this compact hint carries the plan across turns and
+        stops at a changed model, an unavailable action, or the first unexpected frame.
+
+        The actions recorded since the plan's start frame are compared with the plan first: when
+        they are not its prefix, the plan was not followed, and that is said once instead of
+        reporting the plan's predicted frames as diverged. ``actor_can_replan`` is False where the
+        builder owns the model and the planner; the hint then calls a plan that no longer applies
+        out of date instead of asking the actor to re-plan.
+        """
+        try:
+            position = self.validated_plan_position(grid, level=level, turn=turn)
+            status = position["status"]
+            if status == "none":
+                return None
+            plan_length = position["plan_length"]
+            if status == "model_changed":
+                if not actor_can_replan:
+                    return ("Validated plan is out of date: world_model.py changed after the plan "
+                            "was validated; do not follow it.")
+                return "Validated plan paused: world_model.py changed after validation; re-plan before continuing."
+            if status == "not_followed":
+                # Say so once per plan, then stay silent.
+                if getattr(self, "_plan_not_followed_reported", None) == position["plan_key"]:
+                    return None
+                self._plan_not_followed_reported = position["plan_key"]
+                what = (f"the executed action(s) differ from the plan from action "
+                        f"{position['deviation']}/{plan_length} on, so its remaining actions no longer apply")
+                if not actor_can_replan:
+                    return f"Validated plan is out of date: {what}."
+                return (f"Validated plan not followed: {what}; re-plan from the current frame "
+                        "if you still want a plan.")
+            offset = position["offset"]
+            if status == "diverged":
+                if not actor_can_replan:
+                    return (
+                        f"Validated plan is out of date: observed frame diverged after "
+                        f"{offset}/{plan_length} planned action(s); do not follow its remaining "
+                        "actions and inspect the new evidence."
+                    )
                 return (
                     f"Validated plan paused: observed frame diverged after {offset}/{plan_length} "
                     "planned action(s); inspect the new evidence and re-plan."
                 )
-            if offset == plan_length:
+            if status == "complete":
                 return (
                     f"Validated plan trajectory matched all {plan_length} action(s); verify the "
                     "observed outcome before acting again."
                 )
-            action = actions[offset]
+            action = position["actions"][offset]
             name = str(action.get("action", ""))
             legal = {str(item) for item in available}
             if legal and name not in legal:
@@ -770,10 +857,38 @@ class GameWorkspace:
                 next_action = name or "?"
             return (
                 f"Validated plan continuation: observed trajectory matches {offset}/{plan_length} "
-                f"action(s); next action is {next_action}. Stop and re-plan on any later divergence."
+                f"action(s); next action is {next_action}. "
+                + ("Stop and re-plan on any later divergence." if actor_can_replan
+                   else "Stop on any later divergence.")
             )
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             return None
+
+    def _plan_deviation(self, actions: list, level: int, start_turn: int, turn: int) -> int | None:
+        """1-based index of the first planned action that was not the one executed, else None.
+
+        The executed actions are read from the per-turn records of the current attempt
+        (level_<L>/turn_<N>.json names the action that produced frame N). None also when a record
+        is missing or incomplete: without knowing what was executed nothing is claimed."""
+        for index, t in enumerate(range(start_turn + 1, turn + 1)):
+            try:
+                executed = json.loads(
+                    (self.dir / f"level_{level}" / f"turn_{t:03d}.json").read_text())
+            except (OSError, ValueError):
+                return None
+            if not isinstance(executed, dict) or not executed.get("action") or index >= len(actions):
+                return None
+            planned = actions[index]
+            name = str(planned.get("action", ""))
+            if str(executed["action"]) != name:
+                return index + 1
+            if name == "ACTION6" and planned.get("row") is not None and planned.get("col") is not None:
+                if executed.get("row") is None or executed.get("col") is None:
+                    return None
+                if (int(executed["row"]), int(executed["col"])) != (
+                        int(planned["row"]), int(planned["col"])):
+                    return index + 1
+        return None
 
     def _plan_step_matches_claimed_cells(self, artifact: dict, step: int, grid) -> bool:
         """UNKNOWN-aware fallback for a planned step whose full-grid hash did not match.

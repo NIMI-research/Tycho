@@ -12,7 +12,11 @@ Tycho includes native Anthropic and OpenAI transports. The competition-mode scor
 in the README; `artifacts/` holds the compact evidence described in
 [`PAPER_RESULTS.md`](PAPER_RESULTS.md).
 
-This release (0.2.0) is the harness of the updated study. The configurations of the first version
+Version 0.2.0 (tag `v0.2.0`) is the harness of the updated study; check out that tag to rerun the
+study. Later versions change behaviour as listed in the README under "Changes After the Study". Three
+of the four design changes can be switched back with `TYCHO_TRIGGER_INTERRUPT_UNGUARDED=1`,
+`TYCHO_AUTO_PLAN_RECORD=0` and `TYCHO_COMMIT_PLAN_REFERENCE=0`; the corrections and the builder
+prompt change cannot. The configurations of the first version
 (`opus48_*`, `opus5_orchestrator`, `gpt56_sol_orchestrator_max`) still load, but the first-version
 results were produced with version 0.1.0, the first commit of this repository; check out that
 commit to rerun them.

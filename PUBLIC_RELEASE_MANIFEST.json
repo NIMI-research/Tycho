@@ -1,7 +1,7 @@
 {
   "files": {
     ".env.example": {
-      "sha256": "f3b90c02e08fcb89bd6c028ac1e9bed5b963c01b2b428bc9fea69f5e468ce7ca"
+      "sha256": "4efdb2733131e40a75efcbb0a54e4a1f387c195b432c1166ab191c5ab9662cf9"
     },
     ".github/workflows/tests.yml": {
       "sha256": "352e19bc5b1a3c22024f146d2a6280c9a6823a73fa5bff7dc2b37735135f0e08"
@@ -10,7 +10,7 @@
       "sha256": "12012ac157adc2f6d6513efb2a42353f7217121b72fe01c50d34db07b87c83e0"
     },
     "CITATION.cff": {
-      "sha256": "f3217ba0a67ed36eb78908da70c908afdd2f5a138e4ced84da6dcb9be1b04e9e"
+      "sha256": "8e926cb5a7a850aa1c7ba990daa9bf710d4a16d98eacfa5b95fcb621d7037a8b"
     },
     "CONTRIBUTING.md": {
       "sha256": "6490e5937c204ca1789a910d3a6e6929c07b3014b535bedb65c4871231791abf"
@@ -22,7 +22,7 @@
       "sha256": "67518212031cb57d5f6daf4fad5be3b22b04e0641c81fa33b509ee993c335ae2"
     },
     "README.md": {
-      "sha256": "433b5ee83472faeb8400d4bb6d3eddfea77a59fc90fbd6ede25bacc00f65c3b2"
+      "sha256": "c3c1be023e03af34477d86eb25056f1c5932aa70efdc0932adbaa19607346fd1"
     },
     "artifacts/appendix_metrics.json": {
       "sha256": "1edb4c4d58c2325a700419d7601e3bf995bacdbed2dee9d6b3abf900693232ca"
@@ -139,10 +139,10 @@
       "sha256": "e1114cbff7ebc5745c7c08d3dea6247b52c53cf62bd1110b8d1afa17e1b40a4f"
     },
     "docs/REPRODUCING.md": {
-      "sha256": "873f2552310b4c505d61bad6047d6b896ba9406f03de6812c0c4c78b3583518e"
+      "sha256": "6ffb56e3cae88056dc06c0a04ff0ce98848cd84149dd64655e4f3f51dfb90f9d"
     },
     "pyproject.toml": {
-      "sha256": "e0c4ba80e06a3d9b828910e81050116a2d3041a88c40a7fc1f43adc7126190cf"
+      "sha256": "8255934045a38651c705a1b051f98f9ad806e126a63b6cba0384efe06f2dcec6"
     },
     "scripts/smoke_provider.py": {
       "sha256": "8921799eb87eec24cf8d86d13036ac06e74736b6423791cf957c1220308b122d"
@@ -157,10 +157,13 @@
       "sha256": "d44dbba233c50b11d5d21f325a072cb4990cb54b22bdb0e249ec89edd7061e72"
     },
     "tests/agent/test_action_commits.py": {
-      "sha256": "63c0e0d0f2a18ce5bc34e1685c71c6dec1dc69f8107293cfe53df888e83df3f1"
+      "sha256": "6b57d878a39dd796a09f96af86158aa43d7c083762151742c86308a3bf3581d4"
     },
     "tests/agent/test_animation_summary.py": {
       "sha256": "03200ddbdbc6a0baf50e3e0ea8a1dd3f77aabfd726b02fee90b2c530645d100b"
+    },
+    "tests/agent/test_commit_plan_reference.py": {
+      "sha256": "201c26198d3e2252dfe580e3d339442761da68d8e0019149d22fbb706aaf8a08"
     },
     "tests/agent/test_commit_transcript_fidelity.py": {
       "sha256": "c8d4216c5c7fb08922d9fdbd8df00758fdfee2c7cc41202225cce2b50f3ea6d2"
@@ -175,7 +178,10 @@
       "sha256": "e5c929afcb83cf264c7151d0ed41cd1697abb53bc09ae59d0672a01ffe390180"
     },
     "tests/agent/test_level_boundary.py": {
-      "sha256": "20e3da310ab09e9b270d23515c876373e98e7ff2020c112c8629c5c04717506b"
+      "sha256": "36c0af2e7442fd707547e1c14944394f8f88e8f2fb022ea4b0646a0bf6384a63"
+    },
+    "tests/agent/test_noop_tally.py": {
+      "sha256": "e2ee3dbf9a45c1eb53c8925d0f5a084c1f8afd4debd7d62c76e7a06fbdcc5505"
     },
     "tests/agent/test_perception_image_delivery.py": {
       "sha256": "c79289df04641c194131fada55d7efb75defe09942d71624eff1ae1eae4105ee"
@@ -202,13 +208,16 @@
       "sha256": "3e4ba855f4057f196a2e5788ae56e0a383bd3a3fff4d6e8ed93787c6437267e8"
     },
     "tests/agent/test_trigger_dispatch.py": {
-      "sha256": "0e7950bdc644b41b593946a04735f0ffe1932240ef30d3fc192d101a408e24fa"
+      "sha256": "8089aaa3d0f32e1cf13ff0b78fcc1f0224cdb035d4d3c6cc542d86d55c4cd6b6"
+    },
+    "tests/agent/test_validated_plan_hint_modes.py": {
+      "sha256": "a6d71f426c35573181f124fa83356311bb79f17925f7584f4e19bd97d03a89a0"
     },
     "tests/agent/test_verify_state_probe.py": {
-      "sha256": "0a4aac850629b4aaabf45aae609f4c6dded8f56f88efa71f18e34e8b70776659"
+      "sha256": "360193d624a03be86fae4d21af1d574c337cf88a59e13359478b3eb7de3a38d2"
     },
     "tests/agent/test_wm_signal.py": {
-      "sha256": "feee474247fd1ec7b07095e0a8d249634c2685d0530bb63c574caeff56c6699d"
+      "sha256": "e703342a89c6151bbd0f5412655f1900df08aa5f4189139a31cb0434323301b9"
     },
     "tests/agent/test_world_model_guard_partial_render.py": {
       "sha256": "a8dfe373655a339192e7a3162c3c517669b5459c3d28e9704efa5d71e9d215fc"
@@ -271,13 +280,13 @@
       "sha256": "4e8380b8e48b7939f21e49fc5db4652d024f7aa170952b486fb59f7195a96913"
     },
     "tests/prompts/test_actor_prompt_contracts.py": {
-      "sha256": "648f363582f96bd45b628bbbf1de31e3f0ba16550d81f668dd5e2f17ecbad310"
+      "sha256": "9ab129ce960ddfa44e2accc171cee30c7ff58d03b063774f3e8e0b7e8247b9be"
     },
     "tests/serving/test_pricing.py": {
       "sha256": "1a49f74df3569d84fbecd02bcbdb924478e73fbdc2588af215855fa2551c873a"
     },
     "tests/serving/test_public_backends.py": {
-      "sha256": "a4c3eaa681a5f2ccea5c0c65ee9e35ea6577512577733def9154ac3b20da2d19"
+      "sha256": "5696ca0eef5260250243fb88576401bc290103774304049d6ac060c2c06088e7"
     },
     "tests/serving/test_study_request_contract.py": {
       "sha256": "01255d1320edf4df5d36937fe499a9b648c741427c65506e4bfcb045943b29cd"
@@ -301,7 +310,7 @@
       "sha256": "9059e0420fbb0e802d5d0e06d455686e88bf4b84b5afb9776b84808b45b7a509"
     },
     "tests/workspace/test_agent_tool_feedback.py": {
-      "sha256": "a03b70045e3eeb7cfbc8850ed2f985790a7756245d1811d3e4c19da122dc6cce"
+      "sha256": "acebc77d9c73a0600c01a64524688c010079e11468a20569d754b756015d8246"
     },
     "tests/workspace/test_animation_events.py": {
       "sha256": "c4620259fb05932cd46dd138e15c9c17637ff8685155cb60381ed90e98faee9c"
@@ -321,14 +330,17 @@
     "tests/workspace/test_observation_variants.py": {
       "sha256": "2777cb47e6cb26c7b88007d1884a6ffdfd8567fe3bbb6e6ab6e7c69aa537c70c"
     },
+    "tests/workspace/test_plan_script.py": {
+      "sha256": "d6f9908abc764a2a130b0150571cbbdb4484e0bc5df3bae056ef425e0950e0c7"
+    },
     "tests/workspace/test_run_python_cli_rewrite.py": {
       "sha256": "4c0dff914c88b8ab202eb04fe9c667c11eb988b7ec012b3d5ee7a9ed1ef42f7a"
     },
     "tests/workspace/test_sandbox_runtime.py": {
-      "sha256": "bfe2393a14a6f867572e1ffd6f96470954548b51f897918f165a700abec2c60e"
+      "sha256": "976bd710c8bd7b0016b7656b053f7c674353e90213554d478eb36a18f1710df5"
     },
     "tests/workspace/test_seed_model_notes.py": {
-      "sha256": "6ad09701695b185cc5b145c7f91bb333a3aa2e2ce6e929d96fe210a7aed48d75"
+      "sha256": "300d90c9684ff7763367fbe827ce4ad0ef05b1e90a294b61f0b7f5d79756cabe"
     },
     "tests/workspace/test_transition_index.py": {
       "sha256": "34e92e3ca0976fad5a1aad47d98cb06ee8c2b958301e6f39959cb69894a012ee"
@@ -337,19 +349,22 @@
       "sha256": "15db7e45c847124580a508120cfc3f60a56f1133d68d93a72c7e9dc2aa8585dc"
     },
     "tests/workspace/test_validated_plan_artifact.py": {
-      "sha256": "e2c4977bad79cc1151790caacd574297188f285db7fd895ff1f41bf2b19b8677"
+      "sha256": "ca29ca9d13cbcd3bfca1cfe15684c1bc76f386392730817c13638de03d71402c"
+    },
+    "tests/workspace/test_verifier_turn_labels.py": {
+      "sha256": "df3534c812af9ebe4810260514606730f3eb6565c96593a4f9849c4ec75f98a1"
     },
     "tests/workspace/test_vision_png_consistency.py": {
       "sha256": "df39ef664bf73517dff4f0b4c0e0d606ec00ec1957be649d6df8c0538b18d133"
     },
     "tests/workspace/test_wm_feedback_planner_scope.py": {
-      "sha256": "5b450a1c6ffa7dafc0af11d0652c61b68426cdca0adc4313370b5c4713b8d09f"
+      "sha256": "ba62d0c357a3ca52998ae3da2b68b787b5535cb2d5156b5209b67106222171df"
     },
     "tests/workspace/test_wm_feedback_report_order.py": {
-      "sha256": "8c1dfd8d27c89fcc4f476c6f04970db3a1fb16a96b7b1b86c2f1c1cd37dcc040"
+      "sha256": "4465e754f373aa43d40e101803884d9e826916a986e279688c51b0e5ca880fe1"
     },
     "tests/workspace/test_wmlib_planning.py": {
-      "sha256": "a906e37188f061ef0bcfcf097cc6332b0aec81afec3d7ccc40abeb02527d432d"
+      "sha256": "fcfc5b81d10dc2e8cc971fe4fe1189341e131aebc5c55f86d09f3c71e77e5375"
     },
     "tests/workspace/test_wmlib_segmentation.py": {
       "sha256": "a1384650c4d43bfe9543eb4bcfe92a4ef0e75901e2ba2915f80ec79640dc1183"
@@ -367,13 +382,13 @@
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "tycho/agent/action_commit.py": {
-      "sha256": "311cd85c0958912c5616a9ba7747483892a93f85021c1cfb6fcade2468484aef"
+      "sha256": "15c5b4accceaefe454c850aaaba10a48f04406e2b4759bb3ad8e1b74298c0c58"
     },
     "tycho/agent/agent.py": {
-      "sha256": "26b20251a7941b65b838304f920dbd02be3ed586aeea8633c60aad219c52c194"
+      "sha256": "d4504c2f5356dd5d02d8a8f58418ada1f6be2e7e6b4c15fc3eef83245079e33b"
     },
     "tycho/agent/builder.py": {
-      "sha256": "ea7a88d291a50f4eb18644c64fd9b0e1e3ca3a7560f95f2eccb03fc809e7ded0"
+      "sha256": "81fde050da4537a662873afff0045fb34979fe1fd781c96080da3e3437558804"
     },
     "tycho/agent/colors.py": {
       "sha256": "d266c132404d72174eaa20ce018dd7939e33d92f480b797f7ca31ba7d85ed4a2"
@@ -382,28 +397,28 @@
       "sha256": "64ff524d4f25b79086971319ae8d23057f0df06eefc7d30e98d9e4cbddff2f85"
     },
     "tycho/agent/dispatcher.py": {
-      "sha256": "96ac138864ddba43599297d903616a913e9b0cc9bc26e714de4599f21033222c"
+      "sha256": "10ba2bcf88ce9a1df2cf8e0a0b993d67bee1af8639388f2cdc30eeae537d8aec"
     },
     "tycho/agent/events.py": {
       "sha256": "0040d19561d21727fb3ca2921dfc5576fdb6b0555559f06a8410ad025e898257"
     },
     "tycho/agent/modes.py": {
-      "sha256": "f32c3e03f667161b2e50411e2f28e3c7671df228e402a048da2d1ef6247ad295"
+      "sha256": "a94e1f945cb249743c839fa4c79f4b7728588eb5cccdb764f77cab50e6abec7e"
     },
     "tycho/agent/vision.py": {
       "sha256": "046c8d6886841f0bf9c4ca027d5341a83576c517fbd9bb176af773766f5d92a5"
     },
     "tycho/agent/wm_signal.py": {
-      "sha256": "eaed1d1db5f08ed775ea316bd5ab3dd68729357ed2ebac989a36eb689abab377"
+      "sha256": "a4608dcaed73e6becba161c8c2ba919b824e2589c8b3a1c1e326cec898760018"
     },
     "tycho/config/__init__.py": {
       "sha256": "e67683ac21cd50963251e818399ce7c00600a4b66159011e0c3498fd3c8f6055"
     },
     "tycho/config/run_config.py": {
-      "sha256": "699932f7b62d7a778a71b6f48a9c0e55690171502485e22774641db061d54419"
+      "sha256": "8401f7e37599fd4568c6a9619b035d20b3d3f4f3d1ce7dfcb15ab663ecd78acf"
     },
     "tycho/config/settings.py": {
-      "sha256": "ac12706f75cd5737b7d7aebf89d201d2d430d67654393e9094cf190628ab14aa"
+      "sha256": "ce15c0648bc45e2c095cca71df489c02e92a72766e3b41eca33b1cd19c13c113"
     },
     "tycho/harness/__init__.py": {
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -472,19 +487,19 @@
       "sha256": "789d5fb7ba278dcd77333bb6ddcd28463654ef91c68edb0ea83e59f218020ac1"
     },
     "tycho/prompts/actor.system.j2": {
-      "sha256": "5077b7216186ac14b10fe13b4b9adb50eed7aad48abb23ea264ac344eb06c2e2"
+      "sha256": "a872e65c27c3ef1c3f5088a8eee888ec7b63ebdb14cf580e35975edba53958ad"
     },
     "tycho/prompts/actor.user.j2": {
-      "sha256": "db6266cf775f0ca965a7482d488f7792eb295be3de93398b4c5497b795f62acb"
+      "sha256": "b15704eea30b055376aaf2f72fae0c0306a4768f93f12ff899ee8869f0c7a4a9"
     },
     "tycho/prompts/builder.system.j2": {
-      "sha256": "dd125f20509637d0f529e44c7a69f3649ccb49b558bac3fcf80f33376cfcf3ef"
+      "sha256": "f72420f7a3987106ac608633b25be63dd57bca997a37e6d5ead66f6955837d5a"
     },
     "tycho/prompts/builder.user.j2": {
       "sha256": "d45e0c33b368bcb27beb956b77ab9e3b195cdd484852d4911a04e0018a01dcb4"
     },
     "tycho/prompts/partials/interaction_commit.j2": {
-      "sha256": "fb3b9937127d151a7f9018690ca031dcb1ed59bf1d77f4b4e6fb523f0dff7cfa"
+      "sha256": "f8d8cdd9ee136543794508205589121ff43e0091fa71dc8b3014db2273b1923f"
     },
     "tycho/prompts/partials/meta_reflect_builder.j2": {
       "sha256": "9b9fa508d2c2c79e01a1ffffe13d3ce36a42aea474471e54939deb627571f403"
@@ -496,22 +511,22 @@
       "sha256": "8f3bb47fa81957224e7d25a9720237b8b1e681820f51d8861ac8a3a39e1a9656"
     },
     "tycho/prompts/partials/wm_single.j2": {
-      "sha256": "d3c725f7966313e50b773b7ad550ea16be39ef9ec16d1642cb6598d646d5c772"
+      "sha256": "3293bd7cdccc3c6fd8f897a35bc793f451be02ede75e82bc891c9692b7eade63"
     },
     "tycho/prompts/partials/wm_trigger.j2": {
-      "sha256": "a75c665466284735daa786f3be3bbb6984cb3529475a2f7886ca937d2cdb2c90"
+      "sha256": "3df727a8f5c2a4c8b6ad5d742e963be11c257ddfd4ccb3bf4251f9178b19d693"
     },
     "tycho/prompts/render.py": {
       "sha256": "84924f97a7dbfbde1cafddd0dc28c1d521df0a89abbf5e00e772242ef4b13729"
     },
     "tycho/prompts/scribe.user.j2": {
-      "sha256": "8c488e73319e89aee2933e2b1bcae80ab9d3581a2b5c5b9c8775846db4ef7616"
+      "sha256": "c5cd44868da6395a0ed34516964a62fb2d24575480dc57328c163c6f2f623039"
     },
     "tycho/serving/__init__.py": {
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "tycho/serving/llm_client.py": {
-      "sha256": "c8ed545b11f6655ee436727f49e296c14de9fc395bf6afc06854737fff6c0dd2"
+      "sha256": "2391e6caf13ce09e9b74225d2c033e555f8b1889581923879310b38c185fac07"
     },
     "tycho/serving/pricing.py": {
       "sha256": "555fc0452fd20e9ec38d6a00bf332c0f8c5085f724f3a118fefd74d4a6cb9113"
@@ -535,7 +550,7 @@
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "tycho/workspace/agent_tools.py": {
-      "sha256": "f705440767435059c166028056880ce4edb8aa0036525d4f277907172cebf627"
+      "sha256": "6cc6762e46fd9de0dde349d14cea0d34af03d588ad41799f81310aa117623f42"
     },
     "tycho/workspace/container/Containerfile": {
       "sha256": "291722f5229642c9342402f05f44426a2706bbf5462634eec648adb3ebcad9a4"
@@ -544,19 +559,19 @@
       "sha256": "43d75503eca19f4fff4edecb8463bf21d75d3d298ada01c2909988dcef03c714"
     },
     "tycho/workspace/sandbox.py": {
-      "sha256": "eb2ec2addeede2e04c834442032919f01ed35fc2e6286ec5ff0bd7f5a228398e"
+      "sha256": "8b82bc7ca5e2afad20ce8d4ce4767813781ffc4e435f8dadbf5000e6ffac745d"
     },
     "tycho/workspace/templates/seed_plan.py.tmpl": {
-      "sha256": "776611a6abc67d5e91828e05d122dd8eb6f71eca1812eae0c21971b2a204dfb4"
+      "sha256": "1da584c0a5f8eedc525d176f7a47a0c940bafc585b6df4c34a5dce42d0592a7b"
     },
     "tycho/workspace/templates/seed_verify.py.tmpl": {
-      "sha256": "956a536abab0226f52c0536f8afe6c157eefd6f2f696b53a7b4fd4ad054c441a"
+      "sha256": "5379e029b07fa747fcb0688c4cd6b74628968fb7734b4cd67ba0e0ecab1a23dd"
     },
     "tycho/workspace/templates/seed_world_model.py.tmpl": {
       "sha256": "1e02d3fa775a06ec7c8f92880045671bf565c864865b816f8d46d3681ab2f235"
     },
     "tycho/workspace/templates/wm_feedback_probe.py.tmpl": {
-      "sha256": "70f3ee77e44767acf67fd2c50a2a4d8cf140f3e7d858e4157c005998a3f205bf"
+      "sha256": "9994288a56d32fef0c642a3ff6c19c1331010079326fe6b0425b2d68a61de4cc"
     },
     "tycho/workspace/version_store.py": {
       "sha256": "448c0806f7c1e30767a64a2aa05ed61b700e8c6bf0c687068c66dc9177831180"
@@ -565,13 +580,13 @@
       "sha256": "a8e7d217ec4672bc56b71e272acefbc6b2d1261018d163ee927f1f35f26e6420"
     },
     "tycho/workspace/wmlib_template.py": {
-      "sha256": "4f96acf398ba87ecddeb569e537d9daeb83c504675d07cb6ea98e09aab5b1304"
+      "sha256": "a6f03893ee8ba0cf0f8290b739a36b1c2be661d5fa3c77843553d983932ef04e"
     },
     "tycho/workspace/workspace.py": {
-      "sha256": "9cb336399e7d81c7cddda7275046c9a64e3cad4c8ded187c1c18f9dd247cb074"
+      "sha256": "e258a2e98317a3c93c0446a171b7a551d0da0a3e1911962fabbcb7f792f8f3b1"
     }
   },
-  "generated_at": "2026-11-27T16:59:03.390608+00:00",
+  "generated_at": "2026-11-27T16:59:05.141153+00:00",
   "schema": "tycho.release_manifest",
   "schema_version": 1
 }

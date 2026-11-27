@@ -70,6 +70,10 @@ class TychoSettings:
     effort: str                  # TYCHO_EFFORT, falling back to LLM_EFFORT, then "medium"
     max_tool_steps: int          # ordinary calls/turn before a soft action reminder
     max_text_only_replies: int   # consecutive tool-less replies per decision before a forced action call; 0 = unlimited
+    level_summary_max_rounds: int  # model replies available to one level-boundary consolidation
+    trigger_interrupt_unguarded: bool  # trigger policy: a failed model check also stops none/sparse sequences
+    auto_plan_record: bool       # the planner search in the edit feedback records the plan it finds
+    commit_plan_reference: bool  # commit_actions accepts per-action repeat and a plan reference
     max_calls: int               # whole-game LLM-call ceiling
     max_inference_cost_per_game: float   # list-price cost in USD; 0 = disabled
     max_inference_cost_per_level: float  # list-price cost in USD; 0 = disabled
@@ -117,6 +121,10 @@ class TychoSettings:
             effort=os.environ.get("TYCHO_EFFORT", os.environ.get("LLM_EFFORT", "medium")),
             max_tool_steps=_envint("TYCHO_MAX_TOOL_STEPS", 25),
             max_text_only_replies=_envint("TYCHO_MAX_TEXT_ONLY_REPLIES", 8),
+            level_summary_max_rounds=_envint("TYCHO_LEVEL_SUMMARY_MAX_ROUNDS", 3),
+            trigger_interrupt_unguarded=_envbool("TYCHO_TRIGGER_INTERRUPT_UNGUARDED"),
+            auto_plan_record=_envbool("TYCHO_AUTO_PLAN_RECORD", default=True),
+            commit_plan_reference=_envbool("TYCHO_COMMIT_PLAN_REFERENCE", default=True),
             max_calls=_envint("TYCHO_MAX_LLM_CALLS", 1100),
             max_inference_cost_per_game=_envfloat("TYCHO_MAX_INFERENCE_COST_PER_GAME", 0.0),
             max_inference_cost_per_level=_envfloat("TYCHO_MAX_INFERENCE_COST_PER_LEVEL", 0.0),
@@ -160,6 +168,11 @@ class TychoSettings:
                 raise ValueError(f"TychoSettings.{f} must be >= 0, got {getattr(self, f)}")
         if self.max_tool_steps < 1:
             raise ValueError(f"max_tool_steps must be >= 1, got {self.max_tool_steps}")
+        if self.level_summary_max_rounds < 1:
+            raise ValueError(
+                "level_summary_max_rounds must be >= 1, got "
+                f"{self.level_summary_max_rounds}"
+            )
         if self.animation_summary_max_per_level < 0:
             raise ValueError("animation_summary_max_per_level must be >= 0")
         if self.animation_evidence_keep_per_level < 0:

@@ -492,3 +492,29 @@ def test_recording_and_run_identity_use_the_configured_model() -> None:
         "backend": "openai_responses",
         "model": "test-model",
     }
+
+
+def test_recording_keeps_the_system_prompt_sent_with_each_call() -> None:
+    """A batch-level prompt must not replace or fill in what a call was actually sent with."""
+    cfg = llm_client.LLMConfig(model="m", backend="openai_responses")
+    reply = {"text": "ok", "usage": {"in": 1, "out": 1}}
+    history = [{"role": "user", "content": "hello"}]
+
+    llm_client.start_recording()
+    try:
+        llm_client.set_system_prompt("ACTOR PROMPT")
+        llm_client._record_call(history, [], cfg, "ACTOR PROMPT", "", "freeform", reply, 10)
+        llm_client.set_system_prompt("BUILDER PROMPT")
+        llm_client._record_call(history, [], cfg, "BUILDER PROMPT", "", "builder", reply, 10)
+        first_turn = llm_client.take_recording()
+
+        # A call sent without a system prompt stays without one, whatever was set before.
+        llm_client._record_call(history, [], cfg, "", "", "animation_summary", reply, 10)
+        second_turn = llm_client.take_recording()
+    finally:
+        llm_client.stop_recording()
+
+    assert [(r["call_type"], r["system_prompt"]) for r in first_turn] == [
+        ("freeform", "ACTOR PROMPT"), ("builder", "BUILDER PROMPT"),
+    ]
+    assert [(r["call_type"], r["system_prompt"]) for r in second_turn] == [("animation_summary", "")]

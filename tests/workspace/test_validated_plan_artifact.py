@@ -213,3 +213,186 @@ def test_fully_claimed_plan_writes_no_side_file(tmp_path) -> None:
     artifact = json.loads((ws.dir / "notes" / "validated_plan.json").read_text())
     assert "expected_grids_file" not in artifact
     assert not (ws.dir / "notes" / "validated_plan_expected.npz").exists()
+
+
+def _handwritten_plan(tmp_path, actions, grids, *, start=None):
+    """A workspace whose validated-plan artifact is written directly (no planner run)."""
+    start = [[0]] if start is None else start
+    ws = GameWorkspace(
+        "plan-following", root=str(tmp_path), render=False, available_actions=["ACTION1", "ACTION6"],
+    )
+    ws.record(start, level=0, turn_in_level=0, available=["ACTION1", "ACTION2", "ACTION6"])
+    ws.write_file("world_model.py", WORLD_MODEL)
+
+    def sha(grid):
+        return hashlib.sha256(np.asarray(grid, dtype=np.int16).tobytes()).hexdigest()
+
+    ws.write_file("notes/validated_plan.json", json.dumps({
+        "schema_version": 1,
+        "status": "validated",
+        "start": {"level": 0, "turn": 0, "grid_sha256": sha(start)},
+        "world_model_sha256": hashlib.sha256((ws.dir / "world_model.py").read_bytes()).hexdigest(),
+        "plan_length": len(actions),
+        "actions": actions,
+        "expected_grid_sha256": [sha(grid) for grid in grids],
+    }))
+    return ws
+
+
+_A1 = {"action": "ACTION1", "row": None, "col": None}
+_AVAILABLE = ["ACTION1", "ACTION2", "ACTION6"]
+
+
+def test_hint_says_once_that_the_plan_was_not_followed_instead_of_diverged(tmp_path) -> None:
+    ws = _handwritten_plan(tmp_path, [_A1, _A1, _A1], [[[1]], [[2]], [[3]]])
+    # The actor does something else than the plan: ACTION2 where the plan says ACTION1.
+    ws.record([[7]], level=0, turn_in_level=1, action="ACTION2", available=_AVAILABLE)
+
+    hint = ws.validated_plan_hint([[7]], level=0, turn=1, available=_AVAILABLE)
+
+    assert hint == (
+        "Validated plan not followed: the executed action(s) differ from the plan from action "
+        "1/3 on, so its remaining actions no longer apply; re-plan from the current frame if you "
+        "still want a plan."
+    )
+    assert "diverged" not in hint
+    # Said once per plan, not on every later turn.
+    ws.record([[8]], level=0, turn_in_level=2, action="ACTION2", available=_AVAILABLE)
+    assert ws.validated_plan_hint([[7]], level=0, turn=1, available=_AVAILABLE) is None
+    assert ws.validated_plan_hint([[8]], level=0, turn=2, available=_AVAILABLE) is None
+
+
+def test_other_actions_are_not_reported_as_a_continuation_when_the_frame_happens_to_match(tmp_path) -> None:
+    ws = _handwritten_plan(tmp_path, [_A1, _A1], [[[1]], [[2]]])
+    ws.record([[1]], level=0, turn_in_level=1, action="ACTION2", available=_AVAILABLE)
+
+    hint = ws.validated_plan_hint([[1]], level=0, turn=1, available=_AVAILABLE)
+
+    assert hint.startswith("Validated plan not followed:")
+    assert "continuation" not in hint
+
+
+def test_deviation_names_the_first_planned_action_that_was_not_executed(tmp_path) -> None:
+    ws = _handwritten_plan(tmp_path, [_A1, _A1, _A1], [[[1]], [[2]], [[3]]])
+    ws.record([[1]], level=0, turn_in_level=1, action="ACTION1", available=_AVAILABLE)
+    assert "matches 1/3 action(s); next action is ACTION1" in ws.validated_plan_hint(
+        [[1]], level=0, turn=1, available=_AVAILABLE)
+    ws.record([[5]], level=0, turn_in_level=2, action="ACTION2", available=_AVAILABLE)
+
+    assert "differ from the plan from action 2/3 on" in ws.validated_plan_hint(
+        [[5]], level=0, turn=2, available=_AVAILABLE)
+
+
+def test_followed_plan_keeps_the_divergence_and_continuation_hints(tmp_path) -> None:
+    ws = _handwritten_plan(tmp_path, [_A1, _A1], [[[1]], [[2]]])
+    ws.record([[9]], level=0, turn_in_level=1, action="ACTION1", available=_AVAILABLE)
+
+    # The planned action was executed and the frame is not the predicted one: a real divergence,
+    # reported on every turn as before.
+    for _ in range(2):
+        assert ws.validated_plan_hint([[9]], level=0, turn=1, available=_AVAILABLE) == (
+            "Validated plan paused: observed frame diverged after 1/2 planned action(s); "
+            "inspect the new evidence and re-plan."
+        )
+    assert ws.validated_plan_hint([[1]], level=0, turn=1, available=_AVAILABLE) == (
+        "Validated plan continuation: observed trajectory matches 1/2 action(s); next action is "
+        "ACTION1. Stop and re-plan on any later divergence."
+    )
+
+
+def test_click_targets_are_part_of_following_the_plan(tmp_path) -> None:
+    click = {"action": "ACTION6", "row": 3, "col": 4}
+    ws = _handwritten_plan(tmp_path / "same", [click, _A1], [[[1]], [[2]]])
+    ws.record([[1]], level=0, turn_in_level=1, action="ACTION6", row=3, col=4, available=_AVAILABLE)
+    assert "matches 1/2 action(s)" in ws.validated_plan_hint(
+        [[1]], level=0, turn=1, available=_AVAILABLE)
+
+    other = _handwritten_plan(tmp_path / "other", [click, _A1], [[[1]], [[2]]])
+    other.record([[1]], level=0, turn_in_level=1, action="ACTION6", row=3, col=5,
+                 available=_AVAILABLE)
+    assert other.validated_plan_hint([[1]], level=0, turn=1, available=_AVAILABLE).startswith(
+        "Validated plan not followed:")
+
+
+def test_builder_owned_modes_are_told_the_plan_is_out_of_date_not_to_re_plan(tmp_path) -> None:
+    def hint(ws, grid, turn):
+        return ws.validated_plan_hint(
+            grid, level=0, turn=turn, available=_AVAILABLE, actor_can_replan=False)
+
+    followed = _handwritten_plan(tmp_path / "followed", [_A1, _A1], [[[1]], [[2]]])
+    followed.record([[1]], level=0, turn_in_level=1, action="ACTION1", available=_AVAILABLE)
+    assert hint(followed, [[1]], 1) == (
+        "Validated plan continuation: observed trajectory matches 1/2 action(s); next action is "
+        "ACTION1. Stop on any later divergence."
+    )
+    assert hint(followed, [[9]], 1) == (
+        "Validated plan is out of date: observed frame diverged after 1/2 planned action(s); do "
+        "not follow its remaining actions and inspect the new evidence."
+    )
+
+    ignored = _handwritten_plan(tmp_path / "ignored", [_A1, _A1], [[[1]], [[2]]])
+    ignored.record([[7]], level=0, turn_in_level=1, action="ACTION2", available=_AVAILABLE)
+    assert hint(ignored, [[7]], 1) == (
+        "Validated plan is out of date: the executed action(s) differ from the plan from action "
+        "1/2 on, so its remaining actions no longer apply."
+    )
+    assert hint(ignored, [[7]], 1) is None
+
+    stale = _handwritten_plan(tmp_path / "stale", [_A1, _A1], [[[1]], [[2]]])
+    stale.write_file("world_model.py", WORLD_MODEL + "\n# changed after validation\n")
+    assert hint(stale, [[0]], 0) == (
+        "Validated plan is out of date: world_model.py changed after the plan was validated; do "
+        "not follow it."
+    )
+    for text in (hint(followed, [[1]], 1), hint(followed, [[9]], 1), hint(stale, [[0]], 0)):
+        assert "re-plan" not in text
+
+
+def test_plan_position_reports_each_state_the_hint_and_a_plan_reference_act_on(tmp_path) -> None:
+    """validated_plan_position is the one staleness check behind the hint and `plan` commits."""
+    ws = _handwritten_plan(tmp_path, [_A1, _A1, _A1], [[[1]], [[2]], [[3]]])
+
+    start = ws.validated_plan_position([[0]], level=0, turn=0)
+    assert start["status"] == "current" and start["offset"] == 0 and start["plan_length"] == 3
+    assert start["actions"] == [_A1, _A1, _A1]
+
+    ws.record([[1]], level=0, turn_in_level=1, action="ACTION1", available=_AVAILABLE)
+    assert ws.validated_plan_position([[1]], level=0, turn=1)["offset"] == 1
+    diverged = ws.validated_plan_position([[9]], level=0, turn=1)
+    assert (diverged["status"], diverged["offset"]) == ("diverged", 1)
+
+    # Asking does not consume the hint's once-only "not followed" notice.
+    ws.record([[5]], level=0, turn_in_level=2, action="ACTION2", available=_AVAILABLE)
+    for _ in range(2):
+        position = ws.validated_plan_position([[5]], level=0, turn=2)
+        assert (position["status"], position["deviation"]) == ("not_followed", 2)
+    assert ws.validated_plan_hint([[5]], level=0, turn=2, available=_AVAILABLE).startswith(
+        "Validated plan not followed:")
+
+    other_level = ws.validated_plan_position([[0]], level=1, turn=0)
+    assert other_level["status"] == "none"
+    assert other_level["reason"] == (
+        "the recorded plan was validated on level 0, not on the current level 1")
+    outside = ws.validated_plan_position([[0]], level=0, turn=9)
+    assert outside["status"] == "none" and "turn 9 is outside it" in outside["reason"]
+
+    ws.write_file("world_model.py", WORLD_MODEL + "\n# changed after validation\n")
+    assert ws.validated_plan_position([[1]], level=0, turn=1)["status"] == "model_changed"
+
+    (ws.dir / "notes" / "validated_plan.json").unlink()
+    missing = ws.validated_plan_position([[0]], level=0, turn=0)
+    assert missing == {
+        "status": "none",
+        "reason": "no validated plan is recorded (notes/validated_plan.json does not exist)",
+    }
+
+
+def test_plan_position_is_complete_after_the_last_planned_action(tmp_path) -> None:
+    ws = _handwritten_plan(tmp_path, [_A1, _A1], [[[1]], [[2]]])
+    ws.record([[1]], level=0, turn_in_level=1, action="ACTION1", available=_AVAILABLE)
+    ws.record([[2]], level=0, turn_in_level=2, action="ACTION1", available=_AVAILABLE)
+
+    position = ws.validated_plan_position([[2]], level=0, turn=2)
+
+    assert (position["status"], position["plan_length"]) == ("complete", 2)
+    assert "actions" not in position

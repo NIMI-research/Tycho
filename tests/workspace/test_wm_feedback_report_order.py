@@ -24,7 +24,8 @@ def _grid(pos: int, level: int) -> list[list[int]]:
     return grid.tolist()
 
 
-def _workspace(tmp_path, *, terminal_extra: bool = False) -> GameWorkspace:
+def _workspace(tmp_path, *, terminal_extra: bool = False,
+               current_moves: tuple[int, ...] = (1, 2)) -> GameWorkspace:
     """Two solved levels and two moves on level 2; a marker moves right once per ACTION1."""
     ws = GameWorkspace("report-order", root=str(tmp_path), render=False, available_actions=ACTIONS)
     for level in (0, 1):
@@ -39,7 +40,7 @@ def _workspace(tmp_path, *, terminal_extra: bool = False) -> GameWorkspace:
         ws.record_solved(level=level, action="ACTION1")
         ws.new_level()
     ws.record(_grid(0, 2), level=2, turn_in_level=0, available=ACTIONS)
-    for turn in (1, 2):
+    for turn in current_moves:
         ws.record(_grid(turn, 2), level=2, turn_in_level=turn, action="ACTION1", available=ACTIONS)
     return ws
 
@@ -96,9 +97,9 @@ def test_wrong_model_reports_the_current_level_before_older_levels(tmp_path) -> 
 
     assert lines[1] == "CURRENT_LEVEL: L2"
     assert "CURRENT_LEVEL_DYNAMICS_STATUS: fail — matched 0 / evaluated 2 / observed 2 transitions" in feedback
-    current = feedback.index("    first divergence: L2 turn 1 action ACTION1")
+    current = feedback.index("    first divergence: L2 resulting frame turn 1 action ACTION1")
     all_levels = feedback.index("ALL_LEVELS (L0-L2): ")
-    older = feedback.index("  first older-level divergence: L0 turn 1 action ACTION1")
+    older = feedback.index("  first older-level divergence: L0 resulting frame turn 1 action ACTION1")
     assert current < all_levels < older
 
     # The all-level totals are one line; one divergence per scope, not one per level.
@@ -127,12 +128,36 @@ def test_verified_model_condenses_all_levels_to_one_line(tmp_path) -> None:
     assert "first_actions = ACTION1, ACTION1" in feedback
 
 
+def test_fresh_level_focus_names_an_older_mismatch_only_when_one_exists(tmp_path) -> None:
+    """Level 2 has no transition yet. Nothing fails on the older levels with the right model."""
+    clean = _feedback(_workspace(tmp_path / "clean", current_moves=()), _HEAD + _MOVES_RIGHT)
+
+    assert "CURRENT_LEVEL_DYNAMICS_STATUS: unobserved" in clean
+    assert "DYNAMICS_STATUS: pass" in clean and "OUTCOME_STATUS: pass" in clean
+    assert "TERMINAL_RENDER_STATUS: pass" in clean
+    assert ("NEXT_STEP_FOCUS: explore_current_level — current level has no graded transition "
+            "evidence yet; no older-level check fails") in clean
+    assert "older-level mismatch remains visible" not in clean
+
+    # The clause stays when an older level really fails, on any channel.
+    wrong_dynamics = _feedback(_workspace(tmp_path / "dyn", current_moves=()), _HEAD + _MOVES_DOWN)
+    assert "DYNAMICS_STATUS: fail" in wrong_dynamics
+    assert ("NEXT_STEP_FOCUS: explore_current_level — current level has no graded transition "
+            "evidence yet; older-level mismatch remains visible") in wrong_dynamics
+    wrong_terminal = _feedback(
+        _workspace(tmp_path / "term", terminal_extra=True, current_moves=()), _HEAD + _MOVES_RIGHT)
+    assert "DYNAMICS_STATUS: pass" in wrong_terminal
+    assert "TERMINAL_RENDER_STATUS: fail" in wrong_terminal
+    assert ("NEXT_STEP_FOCUS: explore_current_level — current level has no graded transition "
+            "evidence yet; older-level mismatch remains visible") in wrong_terminal
+
+
 def test_terminal_render_failure_says_which_cells_differed(tmp_path) -> None:
     feedback = _feedback(_workspace(tmp_path, terminal_extra=True), _HEAD + _MOVES_RIGHT)
 
     assert "TERMINAL_RENDER_STATUS: fail" in feedback
     assert (
-        "first older-level terminal-render mismatch: L0 turn 3: 1 claimed cell(s) differ: "
+        "first older-level terminal-render mismatch: L0 pre-action frame turn 3: 1 claimed cell(s) differ: "
         "(4,4) predicted 0 observed 7 (+1 more level(s))"
     ) in feedback
     # An older-level render mismatch does not withhold the current-level planner result.

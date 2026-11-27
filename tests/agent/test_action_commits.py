@@ -399,3 +399,74 @@ def test_parallel_commit_calls_are_rejected_before_any_action() -> None:
             assert choice.reasoning["commit_id"] == "commit_00001"
     finally:
         _restore_env(old)
+
+
+def test_step_that_returns_to_its_start_grid_is_not_called_a_no_op() -> None:
+    """A step whose transition showed other frames is not reported as "blocked move or no-op"."""
+    old = _set_env()
+    os.environ["TYCHO_ANIMATION_SUMMARY"] = "0"
+    try:
+        from tycho.agent.agent import TychoAgent
+
+        class Stub(TychoAgent):
+            def _chat(self, call_type, max_tokens=None):
+                if self.calls == 0:
+                    call = _commit_call("c1", [{"action": "ACTION1"}, {"action": "ACTION2"}])
+                else:
+                    call = _commit_call("c2", [{"action": "ACTION3"}])
+                return {"text": "", "tool_calls": [call]}
+
+        with TemporaryDirectory() as td:
+            agent = Stub()
+            actions = [GameAction.ACTION1, GameAction.ACTION2, GameAction.ACTION3]
+            agent.reset("commit-transient", actions, ws_root=td)
+            start = [[0, 0], [0, 0]]
+
+            agent.choose_action([], _frame(start), actions)
+            # ACTION1: a piece moves out and snaps back; the last frame is the start grid again.
+            agent.choose_action([], _frames([[[1, 0], [0, 0]], [[0, 1], [0, 0]], start]), actions)
+            # ACTION2: one frame, identical to the grid before it.
+            third = agent.choose_action([], _frame(start), actions)
+
+            text = _history_text(agent.history)
+            assert (
+                "1. ACTION1: changed=0 (final grid equals the start grid; 2 intermediate frame(s) "
+                "differed) animation_frames=3."
+            ) in text
+            assert "2. ACTION2: changed=0 (no cells changed: blocked move or no-op)." in text
+            observations = third.reasoning["previous_commit_result"]["observations"]
+            assert observations[0]["animation"]["frames_differing_from_final"] == 2
+            assert observations[0]["delta"] == {"changed": 0, "bbox": None}
+            assert not observations[1]["animation"]
+    finally:
+        _restore_env(old)
+
+
+def test_unchanged_step_wording_depends_on_the_recorded_frames() -> None:
+    from tycho.agent.action_commit import frames_differing_from, macro_result_text
+
+    def line(animation) -> str:
+        commit = {"id": "c1", "guard": "none", "actions": ["ACTION6"], "observations": [{
+            "index": 0, "action": "ACTION6", "row": 3, "col": 4,
+            "delta": {"changed": 0, "bbox": None}, "animation": animation,
+        }]}
+        return macro_result_text(commit).splitlines()[1]
+
+    assert line({}) == "1. ACTION6(row=3,col=4): changed=0 (no cells changed: blocked move or no-op)."
+    # Several returned frames, all equal to the final grid: still nothing observed to change.
+    assert line({"original_frame_count": 4, "unique_frame_count": 1,
+                 "frames_differing_from_final": 0}) == (
+        "1. ACTION6(row=3,col=4): changed=0 (no cells changed: blocked move or no-op) "
+        "animation_frames=4.")
+    assert line({"original_frame_count": 8, "unique_frame_count": 8,
+                 "frames_differing_from_final": 7}) == (
+        "1. ACTION6(row=3,col=4): changed=0 (final grid equals the start grid; 7 intermediate "
+        "frame(s) differed) animation_frames=8.")
+    # A record written before the count existed still does not claim a no-op.
+    assert line({"original_frame_count": 8, "unique_frame_count": 5}) == (
+        "1. ACTION6(row=3,col=4): changed=0 (final grid equals the start grid; intermediate "
+        "frames differed) animation_frames=8.")
+
+    final = [[0, 0], [0, 0]]
+    assert frames_differing_from([[[1, 0], [0, 0]], final, [[0, 0], [0, 2]], final], final) == 2
+    assert frames_differing_from([final, final], final) == 0

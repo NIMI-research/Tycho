@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Plan a sequence of actions to outcome(state) == "level_complete" using world_model.py.
 Usage: python plan.py [auto|astar|bfs|subgoals]   (default auto)
-Optional: TYCHO_PLAN_MAX_NODES=5000 python plan.py astar"""
-import hashlib, importlib.util, json, os, sys, time
+Optional: TYCHO_PLAN_MAX_NODES=5000 python plan.py astar
+Importing this module runs nothing; the search starts only when it is run as a script."""
+import importlib.util, os, sys, time
 
-import numpy as np
 import wmlib
 import world_model
 
@@ -61,139 +61,166 @@ def _custom_plan(start):
     return result.get("plan") if isinstance(result, dict) else result
 
 
+def _reached(target, state):
+    try:
+        return bool(target(state))
+    except Exception:
+        return False
+
+
 def _write_validated_artifact(plan, renders, method, elapsed):
     """Persist a compact, anchored plan handoff for the actor and later diagnostics."""
-    key = wmlib.current_frame_key()
-    grid = wmlib.current_grid()
-    if key is None or grid is None:
-        return None
-    os.makedirs("notes", exist_ok=True)
-    model_bytes = open("world_model.py", "rb").read()
-    artifact = {
-        "schema_version": 1,
-        "status": "validated",
-        "method": method,
-        "start": {
-            "level": int(key[0]),
-            "turn": int(key[1]),
-            "grid_sha256": hashlib.sha256(np.asarray(grid, dtype=np.int16).tobytes()).hexdigest(),
-        },
-        "world_model_sha256": hashlib.sha256(model_bytes).hexdigest(),
-        "plan_length": len(plan),
-        "actions": plan,
-        "expected_grid_sha256": [
-            hashlib.sha256(np.asarray(render, dtype=np.int16).tobytes()).hexdigest()
-            for render in renders
-        ],
-        "validation": "canonical world_model replay reached level_complete",
-        "elapsed_s": round(float(elapsed), 3),
-    }
-    if any((np.asarray(render) == wmlib.UNKNOWN).any() for render in renders):
-        # A predicted grid with unclaimed (UNKNOWN) cells never hashes equal to an observation.
-        # Keep the predicted grids next to the artifact so the plan follower can compare only the
-        # cells the model claimed. The hashes above still identify each grid.
-        expected_path = "notes/validated_plan_expected.npz"
-        np.savez_compressed(expected_path, **{
-            f"step_{i}": np.asarray(render, dtype=np.int16) for i, render in enumerate(renders)
-        })
-        artifact["expected_grids_file"] = expected_path
-    path = "notes/validated_plan.json"
-    with open(path, "w") as f:
-        json.dump(artifact, f, separators=(",", ":"))
-    return path
+    return wmlib._write_validated_plan(world_model, plan, renders, method, elapsed)
 
 
-method = sys.argv[1] if len(sys.argv) > 1 else "auto"
-max_nodes = int(os.environ.get("TYCHO_PLAN_MAX_NODES", "20000"))
-started = time.monotonic()
-print(f"PLANNER_COMMAND: python plan.py {method} (max_nodes={max_nodes})")
-for stale in ("notes/validated_plan.json", "notes/validated_plan_expected.npz"):
-    try:
-        os.remove(stale)
-    except FileNotFoundError:
-        pass
-start = wmlib.current_state(world_model)   # carries hidden state forward through observed actions
-heuristic = getattr(world_model, "heuristic", None)   # optional — uninformed (BFS-like) if absent
-target = lambda s: wmlib.is_level_complete(world_model, s)
-subgoal_diag = None
-plan_diag = None
-plan_source = method
-if method in ("auto", "model") and os.path.exists("planner.py"):
-    plan = _custom_plan(start)
-    plan_status = "found" if plan is not None else "no_plan_within_budget"
-    plan_source = "planner.py"
-elif method == "subgoals":
-    subgoals = world_model.subgoals(start) if hasattr(world_model, "subgoals") else [target]
-    subgoal_diag = wmlib.plan_subgoals_with_diagnostics(
-        world_model, start, subgoals, heuristic=heuristic, max_nodes=max_nodes
-    )
-    plan = subgoal_diag.get("plan") if subgoal_diag.get("status") == "found" else None
-    plan_status = "found" if plan is not None else "no_plan_within_budget"
-    if subgoal_diag.get("status") == "failed_at_subgoal":
-        plan_status = subgoal_diag.get("failed_reason") or "no_plan_within_budget"
-elif method == "bfs":
-    plan_diag = wmlib.plan_bfs_with_diagnostics(world_model, start, target, max_nodes=max_nodes)
-    plan = plan_diag.get("plan") if plan_diag.get("status") == "found" else None
-    plan_status = plan_diag.get("status", "no_plan_within_budget")
-else:
-    plan_diag = wmlib.plan_astar_with_diagnostics(
-        world_model, start, target, heuristic=heuristic, max_nodes=max_nodes
-    )
-    plan = plan_diag.get("plan") if plan_diag.get("status") == "found" else None
-    plan_status = plan_diag.get("status", "no_plan_within_budget")
-    plan_source = "astar" if method in ("auto", "model") else method
-elapsed = time.monotonic() - started
-_print_subgoal_diagnostics(subgoal_diag)
-if plan_diag and plan_diag.get("expanded_nodes") is not None:
-    print(f"PLANNER_EXPANDED_NODES: {plan_diag.get('expanded_nodes')}")
-    print(f"PLANNER_FRONTIER_REMAINING: {plan_diag.get('frontier_remaining')}")
-    print(f"PLANNER_SEEN_STATES: {plan_diag.get('seen_states')}")
-if plan_diag and plan_diag.get("errors"):
-    print("PLANNER_MODEL_ERRORS:")
-    for err in plan_diag.get("errors", [])[:5]:
-        print(f"  {err}")
-if plan is None:
-    print(f"PLANNER_STATUS: {plan_status} (elapsed_s={elapsed:.2f})")
-    if plan_status == "actions_error":
-        print("Interpretation: actions(state) must return full action dicts "
-              "{\"action\": ..., \"row\": ..., \"col\": ...}. Fix actions() before trusting planner output.")
-    elif plan_status == "no_plan_exhausted":
-        print("Interpretation: under the current model/action set, reachable states were exhausted without "
-              "level_complete. If the target/route/off-screen state is not fully grounded, explore or encode "
-              "that evidence before treating this as impossibility. If the model is trusted, consider "
-              "RESET/backtracking; otherwise check outcome() and actions().")
+METHODS = ("auto", "astar", "bfs", "subgoals")
+USAGE = (
+    "Usage: python plan.py [auto|astar|bfs|subgoals]   (default auto; one argument at most)\n"
+    "  auto      planner.py's plan(world_model, start_state) when planner.py exists, else astar\n"
+    "  astar     generic A* guided by heuristic(state)\n"
+    "  bfs       generic breadth-first search\n"
+    "  subgoals  generic A* through subgoals(state) in order\n"
+    "The generic searches expand at most TYCHO_PLAN_MAX_NODES nodes (environment variable, "
+    "default 20000). A found plan is replayed through world_model.py and recorded in "
+    "notes/validated_plan.json only if that replay reaches level_complete."
+)
+
+
+def main(argv):
+    if any(arg in ("-h", "--help") for arg in argv):
+        print(USAGE)
+        return
+    # "model" is the historical name of "auto".
+    if len(argv) > 1 or (argv and argv[0] not in METHODS + ("model",)):
+        print(f"PLANNER_COMMAND: python plan.py {' '.join(argv)}")
+        print("PLANNER_STATUS: not_run_unknown_argument — nothing was searched and "
+              "notes/validated_plan.json is unchanged")
+        print(USAGE)
+        return
+    method = argv[0] if argv else "auto"
+    max_nodes = int(os.environ.get("TYCHO_PLAN_MAX_NODES", "20000"))
+    use_custom = method in ("auto", "model") and os.path.exists("planner.py")
+    started = time.monotonic()
+    if use_custom:
+        # The node budget belongs to the generic searches; planner.py does its own search.
+        print(f"PLANNER_COMMAND: python plan.py {method} (custom planner.py; max_nodes does not apply)")
     else:
-        print("Interpretation: this does not by itself falsify transition(). Check verify.py, outcome(), "
-              "actions(), current-state/game-over constraints, unseen or unencoded target/route/off-screen "
-              "state, and whether the search budget is too small.")
-else:
-    validation = wmlib.validate_plan(
-        world_model, start, plan, target=target, capture_renders=True
-    )
-    if validation.get("status") != "found":
-        print(f"PLANNER_STATUS: rejected_by_canonical_replay (elapsed_s={elapsed:.2f})")
-        print(f"PLANNER_VALIDATION: {validation.get('status')} after "
-              f"{validation.get('steps_validated', 0)}/{len(plan)} step(s)")
-        for err in validation.get("errors") or []:
-            print(f"  {err}")
-    elif not plan:
-        print(f"PLANNER_STATUS: already_at_level_complete according to outcome() (elapsed_s={elapsed:.2f})")
-    else:
-        plan = validation["plan"]
-        artifact = _write_validated_artifact(
-            plan, validation.get("renders") or [], plan_source, elapsed
+        print(f"PLANNER_COMMAND: python plan.py {method} (max_nodes={max_nodes})")
+    discarded = []
+    for stale in ("notes/validated_plan.json", "notes/validated_plan_expected.npz"):
+        try:
+            os.remove(stale)
+            discarded.append(stale)
+        except FileNotFoundError:
+            pass
+    if "notes/validated_plan.json" in discarded:
+        # Said before the search starts, so it is on record even if the search is cut off.
+        print("PLANNER_PREVIOUS_PLAN: discarded — notes/validated_plan.json from an earlier run "
+              "was removed; a new one is written only if this run validates a plan")
+    start = wmlib.current_state(world_model)   # carries hidden state forward through observed actions
+    heuristic = getattr(world_model, "heuristic", None)   # optional — uninformed (BFS-like) if absent
+    target = lambda s: wmlib.is_level_complete(world_model, s)
+    subgoal_diag = None
+    plan_diag = None
+    plan_source = method
+    if use_custom:
+        plan = _custom_plan(start)
+        plan_source = "planner.py"
+        plan_status = "found"
+        if not plan:
+            if _reached(target, start):
+                plan = []   # nothing to do; reported as already_at_level_complete below
+            else:
+                # None or an empty list: planner.py has no plan. That is neither a budget
+                # result nor a plan that failed replay.
+                plan = None
+                plan_status = "no_plan_custom_planner"
+    elif method == "subgoals":
+        subgoals = world_model.subgoals(start) if hasattr(world_model, "subgoals") else [target]
+        subgoal_diag = wmlib.plan_subgoals_with_diagnostics(
+            world_model, start, subgoals, heuristic=heuristic, max_nodes=max_nodes
         )
-        print(f"PLANNER_STATUS: plan_found (elapsed_s={elapsed:.2f}, length={len(plan)})")
-        print("PLANNER_VALIDATION: canonical_replay=pass; final_outcome=level_complete")
-        if artifact:
-            print(f"PLANNER_ARTIFACT: {artifact}")
-        first = plan[0]
-        print(f"PLANNER_PLAN_LEN: {len(plan)}")
-        print(f"PLANNER_FIRST_ACTION: {_compact_action(first)}")
-        if first.get("row") is not None:
-            print(f"PLANNER_FIRST_ACTION_ROW: {first.get('row')}")
-            print(f"PLANNER_FIRST_ACTION_COL: {first.get('col')}")
-        for i, a in enumerate(plan):
-            print(f"  {i+1}. {_compact_action(a)}")
-        print("Validated plan: execute from the anchored current frame only; stop and re-plan if an "
-              "observed frame diverges from the model.")
+        plan = subgoal_diag.get("plan") if subgoal_diag.get("status") == "found" else None
+        plan_status = "found" if plan is not None else "no_plan_within_budget"
+        if subgoal_diag.get("status") == "failed_at_subgoal":
+            plan_status = subgoal_diag.get("failed_reason") or "no_plan_within_budget"
+    elif method == "bfs":
+        plan_diag = wmlib.plan_bfs_with_diagnostics(world_model, start, target, max_nodes=max_nodes)
+        plan = plan_diag.get("plan") if plan_diag.get("status") == "found" else None
+        plan_status = plan_diag.get("status", "no_plan_within_budget")
+    else:
+        plan_diag = wmlib.plan_astar_with_diagnostics(
+            world_model, start, target, heuristic=heuristic, max_nodes=max_nodes
+        )
+        plan = plan_diag.get("plan") if plan_diag.get("status") == "found" else None
+        plan_status = plan_diag.get("status", "no_plan_within_budget")
+        plan_source = "astar" if method in ("auto", "model") else method
+    elapsed = time.monotonic() - started
+    _print_subgoal_diagnostics(subgoal_diag)
+    if plan_diag and plan_diag.get("expanded_nodes") is not None:
+        print(f"PLANNER_EXPANDED_NODES: {plan_diag.get('expanded_nodes')}")
+        print(f"PLANNER_FRONTIER_REMAINING: {plan_diag.get('frontier_remaining')}")
+        print(f"PLANNER_SEEN_STATES: {plan_diag.get('seen_states')}")
+    if plan_diag and plan_diag.get("errors"):
+        print("PLANNER_MODEL_ERRORS:")
+        for err in plan_diag.get("errors", [])[:5]:
+            print(f"  {err}")
+    default_action_states = int(((plan_diag or subgoal_diag) or {}).get("default_action_states") or 0)
+    if default_action_states:
+        # The search fell back to a fixed action set; say so next to its result.
+        print(f"PLANNER_DEFAULT_ACTIONS: actions(state) returned no candidate actions at "
+              f"{default_action_states} expanded state(s); the search used the default set "
+              "ACTION1-ACTION4 there instead of candidates from your actions()")
+    if plan is None:
+        print(f"PLANNER_STATUS: {plan_status} (elapsed_s={elapsed:.2f})")
+        if plan_status == "no_plan_custom_planner":
+            print("Interpretation: planner.py's plan(world_model, start_state) returned no plan (None "
+                  "or an empty list). No generic search was run and no node budget was involved. "
+                  "Repair planner.py, or run python plan.py astar, bfs, or subgoals for a generic search.")
+        elif plan_status == "actions_error":
+            print("Interpretation: actions(state) must return full action dicts "
+                  "{\"action\": ..., \"row\": ..., \"col\": ...}. Fix actions() before trusting planner output.")
+        elif plan_status == "no_plan_exhausted":
+            print("Interpretation: under the current model/action set, reachable states were exhausted without "
+                  "level_complete. If the target/route/off-screen state is not fully grounded, explore or encode "
+                  "that evidence before treating this as impossibility. If the model is trusted, consider "
+                  "RESET/backtracking; otherwise check outcome() and actions().")
+        else:
+            print("Interpretation: this does not by itself falsify transition(). Check verify.py, outcome(), "
+                  "actions(), current-state/game-over constraints, unseen or unencoded target/route/off-screen "
+                  "state, and whether the search budget is too small.")
+    else:
+        validation = wmlib.validate_plan(
+            world_model, start, plan, target=target, capture_renders=True
+        )
+        if validation.get("status") != "found":
+            print(f"PLANNER_STATUS: rejected_by_canonical_replay (elapsed_s={elapsed:.2f})")
+            print(f"PLANNER_VALIDATION: {validation.get('status')} after "
+                  f"{validation.get('steps_validated', 0)}/{len(plan)} step(s)")
+            for err in validation.get("errors") or []:
+                print(f"  {err}")
+        elif not plan:
+            print(f"PLANNER_STATUS: already_at_level_complete according to outcome() (elapsed_s={elapsed:.2f})")
+        else:
+            plan = validation["plan"]
+            artifact = _write_validated_artifact(
+                plan, validation.get("renders") or [], plan_source, elapsed
+            )
+            print(f"PLANNER_STATUS: plan_found (elapsed_s={elapsed:.2f}, length={len(plan)})")
+            print("PLANNER_VALIDATION: canonical_replay=pass; final_outcome=level_complete")
+            if artifact:
+                print(f"PLANNER_ARTIFACT: {artifact}")
+            first = plan[0]
+            print(f"PLANNER_PLAN_LEN: {len(plan)}")
+            print(f"PLANNER_FIRST_ACTION: {_compact_action(first)}")
+            if first.get("row") is not None:
+                print(f"PLANNER_FIRST_ACTION_ROW: {first.get('row')}")
+                print(f"PLANNER_FIRST_ACTION_COL: {first.get('col')}")
+            for i, a in enumerate(plan):
+                print(f"  {i+1}. {_compact_action(a)}")
+            print("Validated plan: execute from the anchored current frame only; stop and re-plan if an "
+                  "observed frame diverges from the model.")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -11,6 +11,11 @@ from tycho.config.settings import animation_numeric_text_enabled
 
 
 GUARD_TYPES = frozenset({"world_model", "sparse", "none"})
+# Upper bound of an action item's `repeat`: no control needs more steps than the grid is wide.
+MAX_ACTION_REPEAT = 64
+# Guards a plan reference can run under. The recorded plan carries no per-action `expect`, so
+# the sparse guard, which needs one, cannot grade it.
+PLAN_REFERENCE_GUARDS = frozenset({"world_model", "none"})
 
 
 def validate_commit_request(
@@ -19,14 +24,54 @@ def validate_commit_request(
     available: list[str],
     last_control: str | None,
     world_model_enabled: bool,
+    extensions_enabled: bool = False,
+    resolve_plan=None,
 ) -> tuple[dict | None, str]:
-    """Return a JSON-safe normalized commitment or a model-facing error."""
+    """Return a JSON-safe normalized commitment or a model-facing error.
+
+    ``extensions_enabled`` accepts the two shorthand forms (TYCHO_COMMIT_PLAN_REFERENCE): an
+    action item's ``repeat`` and a top-level ``plan`` in place of ``actions``. Both are expanded
+    here, so the returned ``actions`` are always the primitives that will be executed, one item
+    per scored action, and everything downstream (guards, the trace) sees only those.
+    ``resolve_plan(count)`` returns ``(actions, info, error)`` for the next ``count`` actions of
+    the recorded plan (all remaining for None); None where no recorded plan can exist. With the
+    extensions off, ``repeat`` and ``plan`` are not part of the tool and are ignored as before.
+    """
 
     if not isinstance(args, dict):
         return None, "Invalid commit_actions: arguments must be an object. No action was committed."
     raw_actions = args.get("actions")
     guard = args.get("guard")
-    if not isinstance(raw_actions, list) or not raw_actions:
+    raw_plan = args.get("plan") if extensions_enabled else None
+    plan_reference = None
+    if raw_plan is not None:
+        if raw_actions is not None:
+            return None, (
+                "Invalid commit_actions: give either actions or plan, not both (leave the other "
+                "out or null). No action was committed."
+            )
+        if resolve_plan is None:
+            return None, (
+                "Invalid commit_actions: plan is unavailable in this mode, which records no "
+                "validated plan. Commit explicit actions. No action was committed."
+            )
+        if not isinstance(raw_plan, dict):
+            return None, (
+                "Invalid commit_actions: plan must be an object, {} for all remaining actions of "
+                "the validated plan or {\"count\": N} for the next N. No action was committed."
+            )
+        count = raw_plan.get("count")
+        if count is not None and (type(count) is not int or count < 1):
+            return None, (
+                "Invalid commit_actions: plan.count must be an integer of at least 1, or left "
+                "out for all remaining actions. No action was committed."
+            )
+    if raw_plan is None and (not isinstance(raw_actions, list) or not raw_actions):
+        if extensions_enabled and resolve_plan is not None:
+            return None, (
+                "Invalid commit_actions: give actions (a non-empty array) or plan. No action was "
+                "committed."
+            )
         return None, (
             "Invalid commit_actions: actions must be a non-empty array. No action was committed."
         )
@@ -36,6 +81,20 @@ def validate_commit_request(
             "none. No action was committed."
         )
     guard_type = str(guard["type"]).lower()
+    if raw_plan is not None:
+        if guard_type not in PLAN_REFERENCE_GUARDS:
+            return None, (
+                f"Invalid commit_actions: plan cannot be combined with guard.type={guard_type}, "
+                "because the recorded plan carries no per-action expectation for that guard. "
+                "Use world_model or none with plan, or commit explicit actions. No action was "
+                "committed."
+            )
+        raw_actions, plan_reference, plan_error = resolve_plan(raw_plan.get("count"))
+        if plan_error or not raw_actions or not isinstance(plan_reference, dict):
+            return None, plan_error or (
+                "Invalid commit_actions: plan cannot be committed: the validated plan has no "
+                "remaining action. No action was committed."
+            )
     if guard_type == "world_model" and not world_model_enabled:
         return None, (
             "Invalid commit_actions: guard.type=world_model is unavailable in this mode. "
@@ -52,26 +111,49 @@ def validate_commit_request(
 
     available_set = set(available)
     normalized: list[dict] = []
+    repeat_expanded = False
     for index, raw in enumerate(raw_actions):
         if not isinstance(raw, dict):
             return None, (
                 f"Invalid commit_actions: actions[{index}] must be an object. "
                 "No action was committed."
             )
+        # How this item is named in an error: by its place in the call, or in the recorded plan.
+        where = (
+            f"action {plan_reference['start_index'] + index + 1} of the validated plan"
+            if plan_reference else f"actions[{index}]"
+        )
         action = str(raw.get("action", "")).upper()
         if action not in available_set:
             choices = ", ".join(available) or "(none)"
             return None, (
-                f"Invalid commit_actions: actions[{index}] requests {action or '(missing)'}, "
+                f"Invalid commit_actions: {where} requests {action or '(missing)'}, "
                 f"which is not currently available. Available actions are: {choices}. "
                 "No action was committed."
             )
+        repeat = raw.get("repeat") if extensions_enabled and plan_reference is None else None
+        if repeat is None:
+            repeat = 1
+        elif type(repeat) is not int or not 1 <= repeat <= MAX_ACTION_REPEAT:
+            return None, (
+                f"Invalid commit_actions: actions[{index}].repeat must be an integer from 1 to "
+                f"{MAX_ACTION_REPEAT}. No action was committed."
+            )
+        elif repeat > 1 and raw.get("expect") is not None:
+            # One expectation cannot describe the frame after each of several executions.
+            return None, (
+                f"Invalid commit_actions: actions[{index}] combines repeat with expect. Every "
+                "executed action needs its own expectation under that guard: list the actions "
+                "separately, or use repeat under guard.type=none or world_model. No action was "
+                "committed."
+            )
+        repeat_expanded = repeat_expanded or repeat > 1
         item: dict = {"action": action}
         if action == "ACTION6":
             row, col = raw.get("row"), raw.get("col")
             if not _coord(row) or not _coord(col):
                 return None, (
-                    f"Invalid commit_actions: actions[{index}] ACTION6 requires integer row and "
+                    f"Invalid commit_actions: {where} ACTION6 requires integer row and "
                     "col in 0-63. No action was committed."
                 )
             item.update(row=row, col=col)
@@ -95,6 +177,8 @@ def validate_commit_request(
                 f"(actions[{index}]). No action was committed."
             )
         normalized.append(item)
+        # Each repetition is its own scored, guarded action.
+        normalized.extend(dict(item) for _ in range(repeat - 1))
 
     if any(item["action"] == "RESET" for item in normalized):
         if len(normalized) != 1:
@@ -114,11 +198,82 @@ def validate_commit_request(
                 "already the fresh attempt start. No action was committed."
             )
 
-    return {
+    commitment = {
         "actions": normalized,
         "guard": guard_type,
         "stop_on_eventful_transient": stop_on_eventful,
-    }, ""
+    }
+    if plan_reference is not None:
+        commitment["plan_reference"] = plan_reference
+    if repeat_expanded:
+        commitment["repeat_expanded"] = True
+    return commitment, ""
+
+
+def plan_reference_rejection(position: dict, *, actor_can_replan: bool) -> str:
+    """Why a plan reference cannot be committed, from GameWorkspace.validated_plan_position()."""
+
+    status = position.get("status")
+    total = position.get("plan_length")
+    if status == "model_changed":
+        why = "world_model.py changed after the plan was validated, so the plan is out of date"
+    elif status == "not_followed":
+        why = (f"the actions executed since the plan's start differ from it from action "
+               f"{position.get('deviation')}/{total} on, so its remaining actions no longer apply")
+    elif status == "diverged":
+        why = (f"the observed frame diverged from the plan's prediction after "
+               f"{position.get('offset')}/{total} planned action(s)")
+    elif status == "complete":
+        why = f"all {total} action(s) of the validated plan have been executed; none remain"
+    else:
+        why = str(position.get("reason") or "no validated plan is recorded")
+    advice = (
+        "Re-plan (python plan.py) or commit explicit actions." if actor_can_replan
+        else "Commit explicit actions."
+    )
+    return (f"Invalid commit_actions: plan cannot be committed: {why}. {advice} "
+            "No action was committed.")
+
+
+def compact_action_runs(actions: list[dict], limit: int = 8) -> str:
+    """First few actions of a sequence, equal neighbours folded (ACTION1 x5), and what is left."""
+
+    runs: list[list] = []
+    for action in actions:
+        label = _observation_action_label(action)
+        if runs and runs[-1][0] == label:
+            runs[-1][1] += 1
+        else:
+            runs.append([label, 1])
+    shown = runs[:limit]
+    text = ", ".join(label if n == 1 else f"{label} x{n}" for label, n in shown)
+    left = sum(n for _, n in runs[limit:])
+    return text + (f", ... (+{left} more)" if left else "")
+
+
+def committed_sequence_echo(commit: dict) -> str:
+    """What the harness expanded a shorthand commitment to, for the tool result.
+
+    "" for a commitment whose actions the actor listed one by one: it knows what it sent.
+    """
+    actions = commit.get("actions") or []
+    reference = commit.get("plan_reference")
+    if reference:
+        first = int(reference["start_index"]) + 1
+        last = int(reference["start_index"]) + len(actions)
+        requested = reference.get("requested_count")
+        short = (
+            f"; {requested} requested, {len(actions)} remained"
+            if requested is not None and requested > len(actions) else ""
+        )
+        span = f"action {first}" if first == last else f"actions {first}-{last}"
+        return (
+            f"Committed {len(actions)} action(s) from the validated plan ({span} "
+            f"of {reference['plan_length']}{short}): {compact_action_runs(actions)}."
+        )
+    if commit.get("repeat_expanded"):
+        return f"Committed {len(actions)} action(s) after expanding repeat: {compact_action_runs(actions)}."
+    return ""
 
 
 def world_model_compile_source(actions: list[dict], artifact_stem: str) -> str:
@@ -262,6 +417,33 @@ def compact_grid_delta(before, after) -> dict:
     }
 
 
+def frames_differing_from(frames, grid) -> int:
+    """How many frames of one transition are not `grid` (the grid the transition ended on)."""
+    final = np.asarray(grid, dtype=np.int16)
+    count = 0
+    for frame in frames:
+        other = np.asarray(frame, dtype=np.int16)
+        if other.shape != final.shape or not np.array_equal(other, final):
+            count += 1
+    return count
+
+
+def _unchanged_step_text(animation: dict | None) -> str:
+    """Wording for a step whose final grid equals the grid before it.
+
+    With a single returned frame nothing was observed to change. With several, the grid changed
+    in between and came back, which is not a blocked move or a no-op."""
+    animation = animation or {}
+    differing = animation.get("frames_differing_from_final")
+    if differing is None and int(animation.get("unique_frame_count", 0) or 0) > 1:
+        # Recorded before the count existed: the distinct frames show that something differed.
+        return "changed=0 (final grid equals the start grid; intermediate frames differed)"
+    if differing:
+        return (f"changed=0 (final grid equals the start grid; {int(differing)} intermediate "
+                "frame(s) differed)")
+    return "changed=0 (no cells changed: blocked move or no-op)"
+
+
 def guard_unavailable_reason(guard: dict | None, limit: int = 120) -> str | None:
     """Short reason when a step's guard could not be evaluated, else None.
 
@@ -310,7 +492,7 @@ def macro_result_text(commit: dict) -> str:
         if changed is None:
             change_text = "changed=?"
         elif changed == 0:
-            change_text = "changed=0 (no cells changed: blocked move or no-op)"
+            change_text = _unchanged_step_text(obs.get("animation"))
         else:
             change_text = f"changed={changed}"
         if delta.get("bbox") is not None:
@@ -362,7 +544,28 @@ def macro_result_text(commit: dict) -> str:
         lines.append(f"The remaining {remaining} action(s) were not executed.")
     if commit.get("model_note"):
         lines.append(str(commit["model_note"]))
+    check_note = trigger_check_note(commit)
+    if check_note:
+        lines.append(check_note)
     return "\n".join(lines)
+
+
+def trigger_check_note(commit: dict) -> str:
+    """Line for a sequence during which the automatic model check failed without stopping it.
+
+    Trigger policy only: the harness recorded the failure on the sequence, let it run on, and
+    fires the builder before the actor's next decision. The actor has to learn both, because the
+    model it may have relied on is about to change. "" when no failure was recorded.
+    """
+    check = commit.get("trigger_check")
+    if not isinstance(check, dict) or not check.get("failed_after_action"):
+        return ""
+    return (
+        f"The automatic world-model check failed after action {int(check['failed_after_action'])} "
+        "of this sequence; the sequence was not interrupted and the later actions were not "
+        "checked. The builder runs once before your next decision, on the evidence up to the end "
+        "of the sequence, and may change world_model.py; its report follows."
+    )
 
 
 def _observation_action_label(obs: dict) -> str:

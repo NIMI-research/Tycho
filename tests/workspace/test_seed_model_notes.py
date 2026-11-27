@@ -79,10 +79,38 @@ def test_level_start_message_names_the_seed_only_when_flagged() -> None:
     assert SEED_MODEL_NOTE in seeded
     assert "reliable world model" not in seeded
     assert "If notes/level_0_insights.md exists, read it." in seeded
+    # The reminder was read as "the file is reset at every level"; it now says it is not.
+    assert (SEED_MODEL_NOTE + " The file persists across levels and is only changed by your own "
+            "edits.\n") in seeded
 
     for authored in (render(wm_is_seed=False), render()):
         assert SEED_MODEL_NOTE not in authored
         assert "If you have derived a reliable world model" in authored
+        assert "whether init_state(grid0, level) still holds for it." in authored
+
+
+def test_level_start_message_in_builder_owned_modes_says_who_has_not_written_the_model() -> None:
+    from tycho.workspace.workspace import SEED_MODEL_NOTE_BUILDER
+
+    def render(variant: str, **extra) -> str:
+        return render_prompt(
+            "actor.user", header="=== Level 1, turn 0 ===", level=1, turn_in_level=0,
+            frame_boundary="level_start", ld="level_1", grid_text="0 0", wm_variant=variant,
+            show_grid=False, show_diff=False, diff="", no_op=False,
+            last_action=None, completed_sequence_length=0, plan_hint=None, turn3="000", **extra,
+        )
+
+    for variant in ("orch", "trigger"):
+        seeded = render(variant, wm_is_seed=True)
+        # the wording of the guard-stop note for these modes
+        assert f"read it. {SEED_MODEL_NOTE_BUILDER}\n" in seeded
+        assert SEED_MODEL_NOTE not in seeded
+        assert "If you have derived a reliable world model" not in seeded
+        assert "your own edits" not in seeded
+
+        written = render(variant, wm_is_seed=False)
+        assert "seed template" not in written
+        assert "whether init_state(grid0, level) still holds for it." in written
 
 
 def _stopped_commit(*, is_seed: bool, actor_writes_wm: bool, reason: str = "world_model_mismatch"):
